@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify-demo:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout aves-core
+        uses: actions/checkout@v4
+        with:
+          repository: yrZhaoweb/aves-core
+          path: aves-core
+
+      - name: Checkout aves-node
+        uses: actions/checkout@v4
+        with:
+          repository: yrZhaoweb/aves-node
+          path: aves-node
+
+      - name: Checkout demo
+        uses: actions/checkout@v4
+        with:
+          path: webrtc-demo
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Build @yrzhao/aves-core
+        working-directory: aves-core
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build @yrzhao/aves-node
+        working-directory: aves-node
+        run: |
+          npm ci
+          npm run build
+
+      - name: Install and test server
+        working-directory: webrtc-demo/server
+        run: |
+          npm ci
+          npm test
+          npm run build
+
+      - name: Install, check, test, and build web
+        working-directory: webrtc-demo/web
+        run: |
+          npm ci
+          npm test
+          npm run build
+
+      - name: Install Playwright Chromium
+        working-directory: webrtc-demo/web
+        run: npx playwright install --with-deps chromium
+
+      - name: Run real two-browser WebRTC E2E tests
+        working-directory: webrtc-demo
+        run: |
+          node server/dist/index.js &
+          SERVER_PID=$!
+          trap "kill $SERVER_PID 2>/dev/null || true" EXIT
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:8080/health >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.25
+          done
+          cd web && npm run test:e2e

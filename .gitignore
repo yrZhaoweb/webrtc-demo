@@ -1,3 +1,8 @@
-node_modules
-dist
-.vscode
+node_modules/
+dist/
+coverage/
+.DS_Store
+playwright-report/
+test-results/
+web/playwright-report/
+web/test-results/
