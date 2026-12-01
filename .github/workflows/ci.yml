@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   verify-demo:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     steps:
       - name: Checkout aves-core
