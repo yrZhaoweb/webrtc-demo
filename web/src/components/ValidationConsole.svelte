@@ -106,7 +106,7 @@
 <section class="validation-console" data-testid="validation-console">
   <div class="console-header">
     <div>
-      <span class="eyebrow">1.1.0 验证台</span>
+      <span class="eyebrow">1.2.0 验证台</span>
       <h3>测试控制台</h3>
     </div>
     <button

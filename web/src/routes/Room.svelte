@@ -1,1773 +1,2857 @@
 <script lang="ts">
-  import { onDestroy, onMount, tick } from "svelte";
-  import { navigate } from "svelte-routing";
-  import type { AvesClient, AvesMessage, Participant } from "@yrzhao/aves-core";
-  import ConnectionStatus from "../components/ConnectionStatus.svelte";
-  import ValidationConsole from "../components/ValidationConsole.svelte";
-  import { createChat, type ChatService } from "../lib/chat";
+  import { onMount, onDestroy, tick } from 'svelte';
+  import { navigate } from 'svelte-routing';
+  import { avesService, MAX_FILE_SIZE_BYTES, type DemoFileTransfer } from '../services/avesService';
+  import { createChat, type ChatService } from '../lib/chat';
   import {
-    createAudioPolicyEnvelope,
     createHistoryRequestEnvelope,
     createHistorySnapshotEnvelope,
+    createMediaStateEnvelope,
     createRoomDissolvedEnvelope,
     isRoomEnvelope,
-  } from "../lib/roomProtocol";
-  import type { ChatMessage } from "../lib/types";
+    type MediaStatePayload,
+  } from '../lib/roomProtocol';
+  import { errorStore } from '../lib/stores';
+  import type { ChatMessage } from '../lib/types';
   import {
-    avesService,
-    type DemoFileTransfer,
-  } from "../services/avesService";
-  import {
+    clearRoomSessionCredentials,
+    copyTextWithFallback,
+    formatBytes,
+    formatFriendlyError,
+    formatSpeed,
     formatTimestamp,
     generateInviteLink,
     generateUserId,
-  } from "../utils";
+    isValidMessage,
+    readRoomSessionCredentials,
+    saveRoomSessionCredentials,
+  } from '../utils';
+  import ConnectionStatus from '../components/ConnectionStatus.svelte';
+  import ValidationConsole from '../components/ValidationConsole.svelte';
 
   export let roomId: string;
 
   const {
-    roomId: joinedRoomId,
-    client,
     participants,
     currentUserId,
     currentUserName,
     isConnecting,
     error,
-    joinRoom,
-    leaveRoom,
+    connectionState,
+    peerStates,
+    peerStatsMap,
     localAudioState,
     localVideoState,
     screenShareState,
     remoteAudioStreams,
     remoteVideoStreams,
+    remoteMutedTracks,
     fileTransfers,
+    pendingIncomingFiles,
+    autoAcceptSmallFiles,
     localPreviewStream,
+    joinRoom,
+    leaveRoom,
+    getClient,
+    isClientInitialized,
     startVoice,
+    switchAudioDevice,
     stopVoice,
     toggleMute,
     startVideo,
+    switchVideoDevice,
     stopVideo,
     toggleVideoMute,
     startScreenShare,
     stopScreenShare,
     sendFile,
+    cancelFileTransfer,
+    clearCompletedTransfers,
     startServerDiagnosticsPolling,
     stopServerDiagnosticsPolling,
+    startPeerStatsPolling,
+    stopPeerStatsPolling,
   } = avesService;
 
-  let chat: ChatService | null = null;
+  let chatService: ChatService | null = null;
   let messages: ChatMessage[] = [];
-  let messageInput = "";
-  let inviteLink = "";
+  let messageInput = '';
+  let messageListElement: HTMLDivElement | null = null;
+  let textareaElement: HTMLTextAreaElement | null = null;
+
+  let showNameModal = false;
+  let joinUserName = '';
+  let joinPassword = '';
+  let joinModalError: string | null = null;
+  let joinNameInputEl: HTMLInputElement | null = null;
+  let joinPasswordInputEl: HTMLInputElement | null = null;
+
   let copySuccess = false;
-  let showParticipants = true;
-  let showNameInput = false;
-  let inputUserName = "";
-  let messageListElement: HTMLElement | null = null;
-  let fileInputElement: HTMLInputElement | null = null;
+  let copyTimer: ReturnType<typeof setTimeout> | null = null;
   let selectedFile: File | null = null;
-  let selectedPeerId = "";
-  let remoteAudioEntries: Array<[string, MediaStream]> = [];
-  let remoteVideoEntries: Array<[string, MediaStream]> = [];
-  let chatUnsubscribe: (() => void) | null = null;
-  let chatEventClient: AvesClient | null = null;
-  let knownParticipantNames = new Map<string, string>();
-  let roomHostId = "";
-  let roomHostName = "";
-  let roomVoiceEnabled = false;
-  let roomStateSynced = false;
+  let selectedPeerId = '';
+  let isSendingFile = false;
+  let isDraggingFile = false;
+  let fileInputElement: HTMLInputElement | null = null;
+
+  let audioPending = false;
+  let videoPending = false;
+  let screenPending = false;
+  let audioDevices: MediaDeviceInfo[] = [];
+  let videoDevices: MediaDeviceInfo[] = [];
+  let selectedAudioDeviceId = '';
+  let selectedVideoDeviceId = '';
+  let showAudioMenu = false;
+  let showVideoMenu = false;
+  let autoplayBlocked = false;
+  const blockedAudioElements = new Set<HTMLAudioElement>();
+
+  let spotlightId: string | null = null;
+  let showDiagnostics = false;
+  let mobileActiveView: 'stage' | 'collab' = 'stage';
+  let showMembersExpanded = false;
+  let unreadCount = 0;
+  let isAtBottom = true;
+
   let isHost = false;
-  let canOpenMicrophone = false;
-  let showHostDisbandConfirm = false;
-  let showRoomClosedDialog = false;
-  let roomClosedMessage = "房间已解散";
-  let isClosingRoom = false;
+  let roomHostId = '';
+  let roomHostName = '';
+  let showDissolveConfirm = false;
+  let dissolvedNotice: string | null = null;
+  let remoteMediaStates = new Map<string, MediaStatePayload>();
 
-  $: {
-    chatUnsubscribe?.();
-    chatUnsubscribe = null;
+  let unsubscribeMessages: (() => void) | null = null;
+  let stopDiagnosticsPolling: (() => void) | null = null;
+  let stopStatsPolling: (() => void) | null = null;
+  let isLeavingRoom = false;
 
-    if (chat) {
-      chatUnsubscribe = chat.messages.subscribe((msgs) => {
-      messages = msgs;
-      void scrollToBottom();
-      });
-    }
+  const syncedPeers = new Set<string>();
+
+  type MessageSegment = { type: 'text' | 'link'; value: string };
+  const URL_SPLIT_REGEX = /(https?:\/\/[^\s<>"']+)/g;
+
+  function splitMessageLinks(content: string): MessageSegment[] {
+    if (!content) return [];
+    const parts = content.split(URL_SPLIT_REGEX);
+    return parts
+      .filter((part) => part.length > 0)
+      .map((part) => ({
+        type: /^https?:\/\//i.test(part) ? 'link' : 'text',
+        value: part,
+      }));
   }
 
-  $: remoteAudioEntries = Array.from($remoteAudioStreams.entries());
-  $: remoteVideoEntries = Array.from($remoteVideoStreams.entries());
-  $: isHost = !!$currentUserId && roomHostId === $currentUserId;
-  $: canOpenMicrophone = roomVoiceEnabled;
-  $: if (
-    selectedPeerId &&
-    !$participants.some((participant) => participant.id === selectedPeerId)
-  ) {
-    selectedPeerId = "";
-  }
-  $: {
-    if ($currentUserId && $currentUserName) {
-      knownParticipantNames.set($currentUserId, $currentUserName);
-    }
-
-    $participants.forEach((participant) => {
-      knownParticipantNames.set(participant.id, participant.name);
-    });
+  function avatarInitial(name: string): string {
+    const trimmed = name.trim();
+    return trimmed ? trimmed.slice(0, 1).toUpperCase() : '?';
   }
 
-  async function scrollToBottom(): Promise<void> {
-    await tick();
-    if (messageListElement) {
-      requestAnimationFrame(() => {
-        if (messageListElement) {
-          messageListElement.scrollTop = messageListElement.scrollHeight;
-        }
-      });
-    }
-  }
-
-  function getUserCredentials(): { userName: string; userId: string } {
-    const params = new URLSearchParams(window.location.search);
-    return {
-      userName: params.get("userName") || inputUserName || "",
-      userId: params.get("userId") || generateUserId(),
-    };
-  }
-
-  function isAlreadyInRoom(): boolean {
-    return $joinedRoomId === roomId && $client !== null;
-  }
-
-  async function handleJoinRoom(): Promise<void> {
-    if (!roomId) {
-      error.set("房间 ID 不存在");
-      return;
-    }
-
-    if (isAlreadyInRoom()) {
-      initializeChat();
-      inviteLink = generateInviteLink(roomId);
-      return;
-    }
-
-    const { userName, userId } = getUserCredentials();
-    if (!userName) {
-      showNameInput = true;
-      return;
-    }
-
-    try {
-      await joinRoom(roomId, userId, userName);
-      initializeChat();
-      inviteLink = generateInviteLink(roomId);
-      showNameInput = false;
-    } catch (joinError) {
-      console.error("Failed to join room:", joinError);
-    }
-  }
-
-  function initializeChat(): void {
-    const clientInstance = $client as AvesClient | null;
-    if (!clientInstance) {
-      return;
-    }
-
-    if (chat && chatEventClient === clientInstance) {
-      return;
-    }
-
-    chat?.destroy();
-    chat = createChat(clientInstance, $currentUserId, $currentUserName);
-    setupUserEventListeners(clientInstance);
-
-    if ($participants.length === 0) {
-      roomHostId = $currentUserId;
-      roomHostName = $currentUserName;
-      roomVoiceEnabled = false;
-      roomStateSynced = true;
-      return;
-    }
-
-    roomStateSynced = false;
-    requestRoomSnapshot();
-  }
-
-  function setupUserEventListeners(
-    clientInstance: AvesClient,
-  ): void {
-    if (chatEventClient === clientInstance) {
-      return;
-    }
-
-    if (chatEventClient) {
-      chatEventClient.off("userJoined", handleSystemUserJoined);
-      chatEventClient.off("userLeft", handleSystemUserLeft);
-      chatEventClient.off("message", handleRoomMessage);
-    }
-
-    chatEventClient = clientInstance;
-    clientInstance.on("userJoined", handleSystemUserJoined);
-    clientInstance.on("userLeft", handleSystemUserLeft);
-    clientInstance.on("message", handleRoomMessage);
-  }
-
-  function handleSystemUserJoined(user: Participant): void {
-    knownParticipantNames.set(user.id, user.name);
-    chat?.addSystemMessage(`${user.name} 已进入房间`);
-
-    if (isHost) {
-      sendSnapshotToPeer(user.id);
-    }
-  }
-
-  function handleSystemUserLeft(userId: string): void {
-    const departedName = knownParticipantNames.get(userId) || "用户";
-    chat?.addSystemMessage(`${departedName} 已离开房间`);
-    knownParticipantNames.delete(userId);
-
-    if (userId === roomHostId && !isHost) {
-      roomHostId = "";
-      roomHostName = "";
-      roomVoiceEnabled = false;
-      roomStateSynced = false;
-
-      if ($localAudioState.active) {
-        stopVoice();
-      }
-
-      openRoomClosedDialog(`${departedName} 已退出，房间已解散`);
-    }
-  }
-
-  function handleRoomMessage(peerId: string, message: unknown): void {
-    if (!isRoomEnvelope(message)) {
-      return;
-    }
-
-    if (message.kind === "history-request") {
-      if (isHost) {
-        sendSnapshotToPeer(peerId);
-      }
-      return;
-    }
-
-    if (message.kind === "history-snapshot") {
-      roomHostId = message.payload.hostId;
-      roomHostName = message.payload.hostName;
-      roomVoiceEnabled = message.payload.audioEnabled;
-      roomStateSynced = true;
-      knownParticipantNames.set(message.payload.hostId, message.payload.hostName);
-      chat?.hydrateMessages(message.payload.history);
-
-      if (!message.payload.audioEnabled && $localAudioState.active) {
-        stopVoice();
-      }
-      return;
-    }
-
-    if (message.kind === "audio-policy") {
-      roomHostId = message.payload.hostId;
-      roomHostName = message.payload.hostName;
-      roomVoiceEnabled = message.payload.enabled;
-      roomStateSynced = true;
-      knownParticipantNames.set(message.payload.hostId, message.payload.hostName);
-
-      if (!message.payload.enabled && $localAudioState.active) {
-        stopVoice();
-      }
-
-      chat?.addSystemMessage(
-        message.payload.enabled
-          ? `${message.payload.hostName} 已开启房间语音`
-          : `${message.payload.hostName} 已关闭房间语音`,
-      );
-      return;
-    }
-
-    if (message.kind === "room-dissolved") {
-      openRoomClosedDialog(message.payload.reason);
-    }
-  }
-
-  function sendEnvelopeToPeerWithRetry(
-    peerId: string,
-    message: AvesMessage,
-    attempt = 0,
-  ): void {
-    const clientInstance = $client as AvesClient | null;
-    if (!clientInstance) {
-      return;
-    }
-
-    try {
-      clientInstance.sendMessageToPeer(peerId, message);
-    } catch (sendError) {
-      if (attempt >= 5) {
-        console.warn("Failed to send room envelope:", sendError);
-        return;
-      }
-
-      window.setTimeout(() => {
-        sendEnvelopeToPeerWithRetry(peerId, message, attempt + 1);
-      }, 400 * (attempt + 1));
-    }
-  }
-
-  function sendSnapshotToPeer(peerId: string): void {
-    if (!chat) {
-      return;
-    }
-
-    const nextHostId = roomHostId || $currentUserId;
-    const nextHostName = roomHostName || $currentUserName;
-
-    if (!nextHostId || !nextHostName) {
-      return;
-    }
-
-    sendEnvelopeToPeerWithRetry(
-      peerId,
-      createHistorySnapshotEnvelope(
-        nextHostId,
-        nextHostName,
-        roomVoiceEnabled,
-        chat.getMessages(),
-      ),
-    );
-  }
-
-  function sendAudioPolicyToPeer(peerId: string, enabled: boolean): void {
-    const nextHostId = roomHostId || $currentUserId;
-    const nextHostName = roomHostName || $currentUserName;
-
-    if (!nextHostId || !nextHostName) {
-      return;
-    }
-
-    sendEnvelopeToPeerWithRetry(
-      peerId,
-      createAudioPolicyEnvelope(enabled, nextHostId, nextHostName),
-    );
-  }
-
-  function requestRoomSnapshot(): void {
-    const clientInstance = $client as AvesClient | null;
-    if (!clientInstance || isHost || roomStateSynced) {
-      return;
-    }
-
-    const request = createHistoryRequestEnvelope($currentUserId, $currentUserName);
-    $participants.forEach((participant) => {
-      sendEnvelopeToPeerWithRetry(participant.id, request);
-    });
-  }
-
-  function openRoomClosedDialog(message: string): void {
-    roomClosedMessage = message;
-    showRoomClosedDialog = true;
-    roomVoiceEnabled = false;
-    roomStateSynced = false;
-
-    if ($localAudioState.active) {
-      stopVoice();
-    }
-  }
-
-  function confirmJoinRoom(): void {
-    if (inputUserName.trim()) {
-      void handleJoinRoom();
-    }
-  }
-
-  async function copyInviteLink(): Promise<void> {
-    try {
-      await navigator.clipboard.writeText(inviteLink);
-      copySuccess = true;
-      setTimeout(() => {
-        copySuccess = false;
-      }, 2000);
-    } catch (copyError) {
-      console.error("Failed to copy invite link:", copyError);
-    }
-  }
-
-  async function sendMessage(): Promise<void> {
-    if (!chat || !messageInput.trim()) {
-      return;
-    }
-
-    chat.sendMessage(messageInput);
-    messageInput = "";
-    await scrollToBottom();
-  }
-
-  async function handleVoiceToggle(): Promise<void> {
-    try {
-      if ($localAudioState.active) {
-        stopVoice();
-        return;
-      }
-
-      if (!canOpenMicrophone) {
-        chat?.addSystemMessage(
-          roomHostName
-            ? `${roomHostName} 尚未开启房间语音`
-            : "请等待房主开启房间语音",
-        );
-        return;
-      }
-
-      await startVoice();
-    } catch (voiceError) {
-      console.error("Failed to toggle voice:", voiceError);
-    }
-  }
-
-  function handleRoomVoiceToggle(): void {
-    if (!isHost) {
-      return;
-    }
-
-    roomVoiceEnabled = !roomVoiceEnabled;
-    roomStateSynced = true;
-    chat?.addSystemMessage(
-      roomVoiceEnabled
-        ? "房主已开启房间语音，所有成员可以打开麦克风"
-        : "房主已关闭房间语音",
-    );
-
-    if (!roomVoiceEnabled && $localAudioState.active) {
-      stopVoice();
-    }
-
-    $participants.forEach((participant) => {
-      sendAudioPolicyToPeer(participant.id, roomVoiceEnabled);
-    });
-  }
-
-  function handleMuteToggle(): void {
-    toggleMute();
-  }
-
-  async function handleVideoToggle(): Promise<void> {
-    try {
-      if ($localVideoState.active) {
-        stopVideo();
-        return;
-      }
-
-      await startVideo();
-    } catch (videoError) {
-      console.error("Failed to toggle video:", videoError);
-    }
-  }
-
-  function handleVideoMuteToggle(): void {
-    toggleVideoMute();
-  }
-
-  async function handleScreenShareToggle(): Promise<void> {
-    try {
-      if ($screenShareState.active) {
-        stopScreenShare();
-        return;
-      }
-
-      await startScreenShare();
-    } catch (shareError) {
-      console.error("Failed to toggle screen share:", shareError);
-    }
-  }
-
-  function attachVideoStream(node: HTMLVideoElement, stream: MediaStream) {
-    node.srcObject = stream;
-    void node.play().catch(() => {});
-
-    return {
-      update(nextStream: MediaStream) {
+  function attachStream(node: HTMLMediaElement, stream: MediaStream | null) {
+    const apply = (nextStream: MediaStream | null) => {
+      if (node.srcObject !== nextStream) {
         node.srcObject = nextStream;
-        void node.play().catch(() => {});
+      }
+      if (nextStream && node.tagName === 'AUDIO') {
+        const playPromise = node.play?.();
+        if (playPromise && typeof playPromise.catch === 'function') {
+          playPromise.catch((err: unknown) => {
+            const name = (err as { name?: string })?.name;
+            if (name === 'NotAllowedError') {
+              blockedAudioElements.add(node as HTMLAudioElement);
+              autoplayBlocked = true;
+            }
+          });
+        }
+      }
+    };
+
+    apply(stream);
+    return {
+      update(nextStream: MediaStream | null) {
+        apply(nextStream);
       },
       destroy() {
-        node.pause();
+        blockedAudioElements.delete(node as HTMLAudioElement);
         node.srcObject = null;
       },
     };
   }
 
-  function handleFileChange(event: Event): void {
-    const input = event.currentTarget as HTMLInputElement;
-    selectedFile = input.files?.[0] ?? null;
-  }
-
-  async function handleFileSend(): Promise<void> {
-    if (!selectedFile) {
-      return;
+  async function resumeBlockedAudio() {
+    for (const el of Array.from(blockedAudioElements)) {
+      try {
+        await el.play();
+        blockedAudioElements.delete(el);
+      } catch {
+        // Ignore if still blocked
+      }
     }
-
-    await sendFiles([selectedFile]);
+    if (blockedAudioElements.size === 0) {
+      autoplayBlocked = false;
+      errorStore.showSuccess('已恢复通话声音播放');
+    }
   }
 
-  async function sendFiles(files: File[]): Promise<void> {
+  function handleMessageScroll() {
+    if (!messageListElement) return;
+    const distance =
+      messageListElement.scrollHeight -
+      messageListElement.scrollTop -
+      messageListElement.clientHeight;
+    isAtBottom = distance < 72;
+    if (isAtBottom) {
+      unreadCount = 0;
+    }
+  }
+
+  async function scrollToBottom(force = false) {
+    await tick();
+    if (!messageListElement) return;
+    if (force || isAtBottom) {
+      messageListElement.scrollTop = messageListElement.scrollHeight;
+      isAtBottom = true;
+      unreadCount = 0;
+    }
+  }
+
+  $: openDataChannelPeers = Array.from($peerStates.values()).filter(
+    (peer) => peer.dataChannelState === 'open',
+  );
+  $: openFileChannelPeers = Array.from($peerStates.values()).filter(
+    (peer) => peer.fileChannelState === 'open' || peer.dataChannelState === 'open',
+  );
+  $: totalTiles = 1 + $participants.length;
+  $: stageGridClass =
+    totalTiles === 1
+      ? 'grid-1'
+      : totalTiles === 2
+        ? 'grid-2'
+        : totalTiles <= 4
+          ? 'grid-4'
+          : 'grid-many';
+
+  $: if (selectedPeerId && !$participants.some((p) => p.id === selectedPeerId)) {
+    selectedPeerId = '';
+  }
+
+  function isRemoteVideoVisible(peerId: string): boolean {
+    const stream = $remoteVideoStreams.get(peerId);
+    if (!stream) return false;
+    const signaled = remoteMediaStates.get(peerId);
+    if (signaled && !signaled.videoActive && !signaled.screenSharing) {
+      return false;
+    }
+    if (signaled?.videoMuted && !signaled.screenSharing) {
+      return false;
+    }
+    const trackMuted = $remoteMutedTracks.get(peerId)?.videoMuted;
+    if (trackMuted && !signaled?.videoActive && !signaled?.screenSharing) {
+      return false;
+    }
+    return true;
+  }
+
+  function currentLocalMediaPayload(): Omit<MediaStatePayload, 'updatedAt'> {
+    return {
+      audioActive: $localAudioState.active,
+      audioMuted: $localAudioState.muted,
+      videoActive: $localVideoState.active,
+      videoMuted: $localVideoState.muted,
+      screenSharing: $screenShareState.active,
+    };
+  }
+
+  function broadcastLocalMediaState(targetPeerId?: string) {
+    if (!isClientInitialized()) return;
+    const client = getClient();
+    const envelope = createMediaStateEnvelope(currentLocalMediaPayload());
     try {
-      for (const file of files) {
-        await sendFile(file, selectedPeerId || undefined);
+      if (targetPeerId) {
+        client.sendMessageToPeer(targetPeerId, envelope);
+      } else {
+        client.sendMessage(envelope);
       }
+    } catch {
+      // Peer channel may not be open yet; will resync on open.
+    }
+  }
 
-      selectedFile = null;
-      if (fileInputElement) {
-        fileInputElement.value = "";
+  function handleDataChannelOpen(peerId: string, state: RTCDataChannelState) {
+    if (state !== 'open') return;
+    broadcastLocalMediaState(peerId);
+
+    if (!syncedPeers.has(peerId)) {
+      syncedPeers.add(peerId);
+      if (isHost) {
+        sendHistorySnapshotToPeer(peerId);
+      } else if ($currentUserId && $currentUserName) {
+        try {
+          getClient().sendMessageToPeer(
+            peerId,
+            createHistoryRequestEnvelope($currentUserId, $currentUserName),
+          );
+        } catch {
+          // Ignore transient send failure
+        }
       }
-    } catch (fileError) {
-      console.error("Failed to send file:", fileError);
     }
   }
 
-  function downloadTransfer(transfer: DemoFileTransfer): void {
-    if (!transfer.blob) {
-      return;
-    }
-
-    const url = URL.createObjectURL(transfer.blob);
-    const anchor = document.createElement("a");
-    anchor.href = url;
-    anchor.download = transfer.name;
-    document.body.appendChild(anchor);
-    anchor.click();
-    anchor.remove();
-    URL.revokeObjectURL(url);
-  }
-
-  function handleLeaveRoom(): void {
-    if (isHost) {
-      showHostDisbandConfirm = true;
-      return;
-    }
-
-    void leaveRoomAndNavigateHome();
-  }
-
-  async function leaveRoomAndNavigateHome(): Promise<void> {
-    await leaveRoom();
-    navigate("/");
-  }
-
-  async function confirmHostDisband(): Promise<void> {
-    if (isClosingRoom) {
-      return;
-    }
-
-    isClosingRoom = true;
-    showHostDisbandConfirm = false;
-
+  function sendHistorySnapshotToPeer(peerId: string) {
+    if (!chatService || !isClientInitialized()) return;
     const hostId = roomHostId || $currentUserId;
     const hostName = roomHostName || $currentUserName;
-
-    $participants.forEach((participant) => {
-      sendEnvelopeToPeerWithRetry(
-        participant.id,
-        createRoomDissolvedEnvelope(
-          hostId,
-          hostName,
-          `${hostName} 已解散房间`,
-        ),
+    if (!hostId) return;
+    try {
+      getClient().sendMessageToPeer(
+        peerId,
+        createHistorySnapshotEnvelope(hostId, hostName, true, chatService.getMessages()),
       );
-    });
-
-    await new Promise((resolve) => window.setTimeout(resolve, 180));
-    await leaveRoomAndNavigateHome();
+    } catch {
+      // Ignore if peer already closed
+    }
   }
 
-  function cancelHostDisband(): void {
-    showHostDisbandConfirm = false;
-  }
+  function handleRoomMessage(peerId: string, message: unknown) {
+    if (!isRoomEnvelope(message)) return;
 
-  async function confirmRoomClosed(): Promise<void> {
-    showRoomClosedDialog = false;
-    await leaveRoomAndNavigateHome();
-  }
-
-  function toggleParticipants(): void {
-    showParticipants = !showParticipants;
-  }
-
-  function handleKeyUp(event: KeyboardEvent): void {
-    if (event.key !== "Enter") {
+    if (message.kind === 'media-state') {
+      remoteMediaStates = new Map(remoteMediaStates);
+      remoteMediaStates.set(peerId, message.payload);
       return;
     }
 
-    if (showNameInput) {
-      confirmJoinRoom();
+    if (message.kind === 'history-request') {
+      if (isHost || (roomHostId && chatService && chatService.getMessages().length > 0)) {
+        sendHistorySnapshotToPeer(peerId);
+      }
       return;
     }
 
-    void sendMessage();
-  }
-
-  async function handleMessagePaste(event: ClipboardEvent): Promise<void> {
-    const files = Array.from(event.clipboardData?.items ?? [])
-      .map((item) => (item.kind === "file" ? item.getAsFile() : null))
-      .filter((file): file is File => file !== null);
-
-    if (files.length === 0) {
+    if (message.kind === 'history-snapshot') {
+      // Only accept host identity if not yet initialized (prevents mid-call host spoofing).
+      if (!roomHostId && message.payload.hostId) {
+        roomHostId = message.payload.hostId;
+        roomHostName = message.payload.hostName;
+        isHost = roomHostId === $currentUserId;
+      }
+      chatService?.hydrateMessages(message.payload.history);
       return;
     }
 
-    event.preventDefault();
-    await sendFiles(files);
-  }
-
-  function participantLabel(peerId: string): string {
-    const participant = $participants.find((item) => item.id === peerId);
-    return participant?.name || knownParticipantNames.get(peerId) || peerId;
-  }
-
-  function attachStream(node: HTMLAudioElement, stream: MediaStream) {
-    node.srcObject = stream;
-    void node.play().catch(() => {});
-
-    return {
-      update(nextStream: MediaStream) {
-        node.srcObject = nextStream;
-        void node.play().catch(() => {});
-      },
-      destroy() {
-        node.pause();
-        node.srcObject = null;
-      },
-    };
-  }
-
-  onMount(() => {
-    const stopDiagnosticsPolling = startServerDiagnosticsPolling();
-    const beforeUnloadHandler = (event: BeforeUnloadEvent) => {
-      if (!isHost || !$joinedRoomId) {
+    if (message.kind === 'room-dissolved') {
+      // Security: only honor dissolve command from the authenticated host peerId.
+      if (roomHostId && peerId !== roomHostId) {
         return;
       }
+      dissolvedNotice = message.payload.reason || `${message.payload.hostName || '房主'}已结束本次会议`;
+      void leaveRoom();
+    }
+  }
 
-      event.preventDefault();
-      event.returnValue = "房主退出将解散房间";
-    };
+  function handleUserJoined(user: { id: string; name: string }) {
+    chatService?.addSystemMessage(`${user.name} 加入了协作室`);
+  }
 
-    window.addEventListener("beforeunload", beforeUnloadHandler);
-    void handleJoinRoom();
+  function handleUserLeft(userId: string) {
+    syncedPeers.delete(userId);
+    if (remoteMediaStates.has(userId)) {
+      remoteMediaStates = new Map(remoteMediaStates);
+      remoteMediaStates.delete(userId);
+    }
+    if (spotlightId === userId) {
+      spotlightId = null;
+    }
+    const leftName = $participants.find((p) => p.id === userId)?.name || '成员';
+    chatService?.addSystemMessage(`${leftName} 离开了协作室`);
+  }
 
-    return () => {
-      stopDiagnosticsPolling();
-      window.removeEventListener("beforeunload", beforeUnloadHandler);
-    };
+  function setupChatAndRoomEvents(isCreatorHint = false) {
+    const client = getClient();
+    const userId = $currentUserId;
+    const userName = $currentUserName;
+
+    if (!userId || !userName) return;
+
+    isHost = isCreatorHint || $participants.length === 0;
+    if (isHost) {
+      roomHostId = userId;
+      roomHostName = userName;
+    }
+
+    chatService = createChat(client, userId, userName);
+    let previousCount = 0;
+    unsubscribeMessages = chatService.messages.subscribe((msgs) => {
+      const added = msgs.length > previousCount;
+      const lastMsg = msgs[msgs.length - 1];
+      previousCount = msgs.length;
+      messages = msgs;
+      if (added) {
+        const isSelf = lastMsg?.senderId === $currentUserId;
+        if (isSelf || isAtBottom) {
+          void scrollToBottom(true);
+        } else {
+          unreadCount += 1;
+        }
+      }
+    });
+
+    client.on('userJoined', handleUserJoined);
+    client.on('userLeft', handleUserLeft);
+    client.on('message', handleRoomMessage);
+    client.on('dataChannelStateChange', handleDataChannelOpen);
+
+    // Sync any already-open channels (e.g. if creator navigated immediately after join).
+    for (const peer of $peerStates.values()) {
+      if (peer.dataChannelState === 'open') {
+        handleDataChannelOpen(peer.peerId, 'open');
+      }
+    }
+
+    stopStatsPolling = startPeerStatsPolling(3000);
+  }
+
+  async function refreshDevices() {
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.enumerateDevices) {
+      return;
+    }
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      audioDevices = devices.filter((d) => d.kind === 'audioinput');
+      videoDevices = devices.filter((d) => d.kind === 'videoinput');
+    } catch {
+      // Ignore permission restrictions before capture
+    }
+  }
+
+  async function toggleDiagnosticsPanel() {
+    showDiagnostics = !showDiagnostics;
+    if (showDiagnostics) {
+      stopDiagnosticsPolling = startServerDiagnosticsPolling(5000);
+    } else {
+      stopDiagnosticsPolling?.();
+      stopDiagnosticsPolling = null;
+      stopServerDiagnosticsPolling();
+    }
+  }
+
+  onMount(async () => {
+    const urlParams = new URLSearchParams(window.location.search);
+    if (urlParams.get('debug') === '1') {
+      void toggleDiagnosticsPanel();
+    }
+
+    // 1. Creator or lobby-joined user already connected in memory
+    if (isClientInitialized() && $currentUserName && $currentUserId) {
+      const saved = readRoomSessionCredentials(roomId);
+      setupChatAndRoomEvents(Boolean(saved?.isCreator));
+      void refreshDevices();
+      return;
+    }
+
+    // 2. Session credentials passed via sessionStorage from Home.svelte (clean URL, no userId leak)
+    const sessionCreds = readRoomSessionCredentials(roomId);
+    if (sessionCreds) {
+      try {
+        await joinRoom(
+          roomId,
+          sessionCreds.userId,
+          sessionCreds.userName,
+          sessionCreds.password,
+        );
+        setupChatAndRoomEvents(Boolean(sessionCreds.isCreator));
+        void refreshDevices();
+        return;
+      } catch (err) {
+        const code = (err as { code?: string })?.code;
+        joinUserName = sessionCreds.userName;
+        joinPassword = '';
+        joinModalError = formatFriendlyError(err, '加入房间失败，请重试');
+        showNameModal = true;
+        await tick();
+        if (code === 'INVALID_PASSWORD') {
+          joinPasswordInputEl?.focus();
+        } else {
+          joinNameInputEl?.focus();
+        }
+        return;
+      }
+    }
+
+    // 3. Direct invite link visitor: prompt for display name & optional room password
+    showNameModal = true;
+    await tick();
+    joinNameInputEl?.focus();
   });
 
   onDestroy(() => {
-    chatUnsubscribe?.();
-    chat?.destroy();
-    if (chatEventClient) {
-      chatEventClient.off("userJoined", handleSystemUserJoined);
-      chatEventClient.off("userLeft", handleSystemUserLeft);
-      chatEventClient.off("message", handleRoomMessage);
+    if (copyTimer) {
+      clearTimeout(copyTimer);
+      copyTimer = null;
     }
-    remoteAudioEntries = [];
+    stopDiagnosticsPolling?.();
+    stopDiagnosticsPolling = null;
+    stopStatsPolling?.();
+    stopStatsPolling = null;
     stopServerDiagnosticsPolling();
+    stopPeerStatsPolling();
+
+    if (isClientInitialized()) {
+      const client = getClient();
+      client.off('userJoined', handleUserJoined);
+      client.off('userLeft', handleUserLeft);
+      client.off('message', handleRoomMessage);
+      client.off('dataChannelStateChange', handleDataChannelOpen);
+    }
+
+    unsubscribeMessages?.();
+    chatService?.destroy();
+    if (!isLeavingRoom) {
+      void leaveRoom();
+    }
   });
+
+  async function handleJoinWithName() {
+    const name = joinUserName.trim();
+    if (!name || $isConnecting) return;
+
+    joinModalError = null;
+    const userId = generateUserId();
+    try {
+      await joinRoom(roomId, userId, name, joinPassword || undefined);
+      saveRoomSessionCredentials({
+        roomId,
+        userId,
+        userName: name,
+        password: joinPassword || undefined,
+        isCreator: false,
+      });
+      showNameModal = false;
+      setupChatAndRoomEvents(false);
+      void refreshDevices();
+    } catch (err) {
+      const code = (err as { code?: string })?.code;
+      joinModalError = formatFriendlyError(err, '加入房间失败');
+      if (code === 'INVALID_PASSWORD') {
+        joinPassword = '';
+        await tick();
+        joinPasswordInputEl?.focus();
+      }
+    }
+  }
+
+  async function copyInviteLink() {
+    const inviteLink = generateInviteLink(roomId);
+    const copied = await copyTextWithFallback(inviteLink);
+    if (copied) {
+      copySuccess = true;
+      errorStore.showSuccess('已复制房间邀请链接');
+      if (copyTimer) clearTimeout(copyTimer);
+      copyTimer = setTimeout(() => {
+        copySuccess = false;
+      }, 2000);
+    } else {
+      errorStore.showWarning(`请手动复制链接：${inviteLink}`);
+    }
+  }
+
+  function handleSendMessage() {
+    if (!isValidMessage(messageInput) || !chatService) return;
+    chatService.sendMessage(messageInput);
+    messageInput = '';
+    if (textareaElement) {
+      textareaElement.style.height = 'auto';
+    }
+  }
+
+  function handleComposerKeydown(event: KeyboardEvent) {
+    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+      event.preventDefault();
+      handleSendMessage();
+    }
+  }
+
+  function autoResizeTextarea() {
+    if (!textareaElement) return;
+    textareaElement.style.height = 'auto';
+    textareaElement.style.height = `${Math.min(textareaElement.scrollHeight, 120)}px`;
+  }
+
+  async function handleToggleVoice() {
+    if (audioPending) return;
+    audioPending = true;
+    showAudioMenu = false;
+    try {
+      if ($localAudioState.active) {
+        stopVoice();
+        chatService?.addSystemMessage('已关闭麦克风');
+      } else {
+        await startVoice(selectedAudioDeviceId || undefined);
+        await refreshDevices();
+        chatService?.addSystemMessage('已开启麦克风');
+      }
+      broadcastLocalMediaState();
+    } catch (err) {
+      errorStore.showError(formatFriendlyError(err, '无法开启麦克风'));
+    } finally {
+      audioPending = false;
+    }
+  }
+
+  function handleToggleMute() {
+    toggleMute();
+    broadcastLocalMediaState();
+  }
+
+  async function handleSwitchAudioDevice(deviceId: string) {
+    selectedAudioDeviceId = deviceId;
+    showAudioMenu = false;
+    if (!$localAudioState.active) {
+      await handleToggleVoice();
+      return;
+    }
+    try {
+      await switchAudioDevice(deviceId);
+      errorStore.showSuccess('已切换麦克风设备');
+    } catch (err) {
+      errorStore.showError(formatFriendlyError(err, '切换麦克风设备失败'));
+    }
+  }
+
+  async function handleToggleVideo() {
+    if (videoPending) return;
+    videoPending = true;
+    showVideoMenu = false;
+    try {
+      if ($localVideoState.active) {
+        stopVideo();
+      } else {
+        await startVideo(selectedVideoDeviceId || undefined);
+        await refreshDevices();
+      }
+      broadcastLocalMediaState();
+    } catch (err) {
+      errorStore.showError(formatFriendlyError(err, '无法开启摄像头'));
+    } finally {
+      videoPending = false;
+    }
+  }
+
+  function handleToggleVideoMute() {
+    toggleVideoMute();
+    broadcastLocalMediaState();
+  }
+
+  async function handleSwitchVideoDevice(deviceId: string) {
+    selectedVideoDeviceId = deviceId;
+    showVideoMenu = false;
+    if (!$localVideoState.active) {
+      await handleToggleVideo();
+      return;
+    }
+    try {
+      await switchVideoDevice(deviceId);
+      errorStore.showSuccess('已切换摄像头设备');
+    } catch (err) {
+      errorStore.showError(formatFriendlyError(err, '切换摄像头设备失败'));
+    }
+  }
+
+  async function handleToggleScreenShare() {
+    if (screenPending) return;
+    screenPending = true;
+    try {
+      if ($screenShareState.active) {
+        stopScreenShare();
+      } else {
+        await startScreenShare(false);
+      }
+      broadcastLocalMediaState();
+    } catch (err) {
+      const name = (err as { name?: string })?.name;
+      if (name !== 'AbortError' && name !== 'NotAllowedError') {
+        errorStore.showError(formatFriendlyError(err, '无法开启屏幕共享'));
+      } else if (name === 'NotAllowedError') {
+        errorStore.showInfo('已取消屏幕共享授权');
+      }
+    } finally {
+      screenPending = false;
+    }
+  }
+
+  function selectFile(file: File | null) {
+    if (!file) {
+      selectedFile = null;
+      return;
+    }
+    if (file.size > MAX_FILE_SIZE_BYTES) {
+      errorStore.showError(`文件 "${file.name}" 超过 100 MB 单文件限制`);
+      selectedFile = null;
+      if (fileInputElement) fileInputElement.value = '';
+      return;
+    }
+    selectedFile = file;
+  }
+
+  function handleFileChange(event: Event) {
+    const input = event.currentTarget as HTMLInputElement;
+    selectFile(input.files?.[0] ?? null);
+  }
+
+  function handleDropFile(event: DragEvent) {
+    event.preventDefault();
+    isDraggingFile = false;
+    const file = event.dataTransfer?.files?.[0] ?? null;
+    selectFile(file);
+  }
+
+  async function handleSendFile() {
+    if (!selectedFile || isSendingFile) return;
+
+    if (openFileChannelPeers.length === 0) {
+      errorStore.showWarning('暂无已建立 P2P 文件通道的在线成员，请等待他人加入');
+      return;
+    }
+
+    isSendingFile = true;
+    try {
+      await sendFile(selectedFile, selectedPeerId || undefined);
+      errorStore.showSuccess(`文件 "${selectedFile.name}" 发送完成`);
+      selectedFile = null;
+      if (fileInputElement) {
+        fileInputElement.value = '';
+      }
+    } catch (err) {
+      errorStore.showError(formatFriendlyError(err, '文件发送失败'));
+    } finally {
+      isSendingFile = false;
+    }
+  }
+
+  function handleCancelTransfer(transfer: DemoFileTransfer) {
+    const cancelled = cancelFileTransfer(transfer.peerId, transfer.transferId);
+    if (cancelled) {
+      errorStore.showInfo(`已取消传输 "${transfer.name}"`);
+    }
+  }
+
+  function downloadFile(transfer: DemoFileTransfer) {
+    if (!transfer.blob) return;
+    const objectUrl = URL.createObjectURL(transfer.blob);
+    const link = document.createElement('a');
+    link.href = objectUrl;
+    link.download = transfer.name;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+  }
+
+  function transferStatusLabel(status: DemoFileTransfer['status']): string {
+    switch (status) {
+      case 'in-progress':
+        return '传输中';
+      case 'completed':
+        return '已完成';
+      case 'cancelled':
+        return '已取消';
+      case 'failed':
+      default:
+        return '失败';
+    }
+  }
+
+  function toggleFullscreenTile(elementId: string) {
+    const el = document.getElementById(elementId);
+    if (!el) return;
+    if (document.fullscreenElement === el) {
+      void document.exitFullscreen?.();
+    } else {
+      void el.requestFullscreen?.();
+    }
+  }
+
+  function handleLeaveClick() {
+    if (isHost && $participants.length > 0) {
+      showDissolveConfirm = true;
+      return;
+    }
+    void leaveRoomAndNavigateHome();
+  }
+
+  async function confirmDissolveRoom() {
+    if (isClientInitialized() && roomHostId) {
+      try {
+        getClient().sendMessage(
+          createRoomDissolvedEnvelope(
+            roomHostId,
+            roomHostName || $currentUserName || '房主',
+            `${roomHostName || $currentUserName || '房主'}已结束本次协作会话`,
+          ),
+        );
+      } catch {
+        // Ignore send errors on closing
+      }
+    }
+    showDissolveConfirm = false;
+    await leaveRoomAndNavigateHome();
+  }
+
+  async function leaveRoomAndNavigateHome() {
+    isLeavingRoom = true;
+    clearRoomSessionCredentials(roomId);
+    await leaveRoom();
+    navigate('/');
+  }
+
+  function handleWindowKeydown(event: KeyboardEvent) {
+    if (event.key !== 'Escape') return;
+    if (showAudioMenu) showAudioMenu = false;
+    if (showVideoMenu) showVideoMenu = false;
+    if (showDissolveConfirm) showDissolveConfirm = false;
+    if (showDiagnostics) void toggleDiagnosticsPanel();
+  }
 </script>
 
+<svelte:window on:keydown={handleWindowKeydown} />
+
 <div class="room">
-  <div class="room-header">
-    <div class="header-left">
-      <h1>聊天室</h1>
-      {#if $joinedRoomId}
-        <span class="room-id">房间 ID: {$joinedRoomId}</span>
-      {/if}
-    </div>
-    <div class="header-actions">
-      {#if $joinedRoomId}
-        <ConnectionStatus />
-      {/if}
-      <button class="leave-btn" on:click={handleLeaveRoom}>离开房间</button>
-    </div>
-  </div>
+  <!-- Entry modal for direct invite links or password retry -->
+  {#if showNameModal}
+    <div class="modal-overlay" role="presentation">
+      <div
+        class="modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="join-modal-title"
+      >
+        <h2 id="join-modal-title">加入协作室</h2>
+        <p class="modal-subtitle">房间号：<code title={roomId}>{roomId}</code></p>
 
-  {#if showNameInput}
-    <div class="name-input-overlay">
-      <div class="name-input-modal">
-        <h2>输入您的名字</h2>
-        <p>加入房间前请输入您的名字</p>
-        <input
-          bind:value={inputUserName}
-          type="text"
-          placeholder="请输入您的名字"
-          class="name-input"
-          on:keyup={handleKeyUp}
-        />
-        <button
-          class="confirm-btn"
-          on:click={confirmJoinRoom}
-          disabled={!inputUserName.trim()}
-        >
-          加入房间
-        </button>
-      </div>
-    </div>
-  {/if}
+        <form class="modal-form" on:submit|preventDefault={() => void handleJoinWithName()}>
+          <label class="modal-label" for="modal-join-name">您的昵称</label>
+          <input
+            id="modal-join-name"
+            bind:this={joinNameInputEl}
+            bind:value={joinUserName}
+            type="text"
+            maxlength="40"
+            placeholder="请输入您的名字"
+            class="modal-input"
+            on:keydown={(e) => {
+              if (e.key === 'Enter' && !e.isComposing) {
+                e.preventDefault();
+                void handleJoinWithName();
+              }
+            }}
+          />
 
-  {#if $isConnecting}
-    <div class="connecting-status">
-      <div class="spinner"></div>
-      <p>正在连接...</p>
-    </div>
-  {/if}
+          <label class="modal-label" for="modal-join-password">房间密码（如房间已加密）</label>
+          <input
+            id="modal-join-password"
+            bind:this={joinPasswordInputEl}
+            bind:value={joinPassword}
+            type="password"
+            maxlength="64"
+            placeholder="无密码请留空"
+            class="modal-input"
+            autocomplete="current-password"
+          />
 
-  {#if $error}
-    <div class="error-banner">
-      <span>{$error}</span>
-      <button on:click={() => navigate("/")}>返回首页</button>
-    </div>
-  {/if}
+          {#if joinModalError}
+            <div class="modal-error" role="alert">{joinModalError}</div>
+          {/if}
 
-  {#if showHostDisbandConfirm}
-    <div class="dialog-overlay">
-      <div class="dialog-card">
-        <h2>解散房间</h2>
-        <p>你是房主，退出房间会直接解散房间，所有成员都会被移出。</p>
-        <div class="dialog-actions">
-          <button class="secondary-btn" on:click={cancelHostDisband}>取消</button>
-          <button class="leave-btn" on:click={() => void confirmHostDisband()} disabled={isClosingRoom}>
-            {isClosingRoom ? "正在解散..." : "退出并解散"}
-          </button>
-        </div>
-      </div>
-    </div>
-  {/if}
-
-  {#if showRoomClosedDialog}
-    <div class="dialog-overlay">
-      <div class="dialog-card">
-        <h2>房间已解散</h2>
-        <p>{roomClosedMessage}</p>
-        <div class="dialog-actions single">
-          <button class="confirm-btn" on:click={() => void confirmRoomClosed()}>
-            确认
-          </button>
-        </div>
-      </div>
-    </div>
-  {/if}
-
-  {#if $joinedRoomId}
-    <div class="room-content">
-      <aside class="sidebar" class:collapsed={!showParticipants}>
-        <button class="toggle-sidebar-btn" on:click={toggleParticipants}>
-          {showParticipants ? "◀" : "▶"}
-        </button>
-
-        {#if showParticipants}
-          <div class="sidebar-content">
-            <section class="invite-section">
-              <h3>邀请链接</h3>
-              <div class="invite-link-container">
-                <input type="text" value={inviteLink} readonly class="invite-link-input" />
-                <button class="copy-btn" on:click={copyInviteLink}>
-                  {copySuccess ? "✓ 已复制" : "复制"}
-                </button>
-              </div>
-            </section>
-
-            <section class="participants-section" data-testid="participants-panel">
-              <h3>在线 ({$participants.length + 1})</h3>
-              <div class="participants-list">
-                <div class="participant current-user">
-                  <span class="participant-icon">👤</span>
-                  <span class="participant-name">
-                    {$currentUserName} (你)
-                    {#if isHost}
-                      <span class="host-badge">房主</span>
-                    {/if}
-                  </span>
-                </div>
-                {#each $participants as participant (participant.id)}
-                  <div class="participant" data-testid={`participant-${participant.id}`}>
-                    <span class="participant-icon">👤</span>
-                    <span class="participant-name">
-                      {participant.name}
-                      {#if participant.id === roomHostId}
-                        <span class="host-badge">房主</span>
-                      {/if}
-                    </span>
-                  </div>
-                {/each}
-              </div>
-            </section>
+          <div class="modal-actions">
+            <button
+              type="button"
+              class="btn-secondary"
+              on:click={() => navigate('/')}
+              disabled={$isConnecting}
+            >
+              返回首页
+            </button>
+            <button
+              type="submit"
+              class="btn-primary"
+              disabled={!joinUserName.trim() || $isConnecting}
+            >
+              {$isConnecting ? '加入中…' : '加入房间'}
+            </button>
           </div>
-        {/if}
-      </aside>
+        </form>
+      </div>
+    </div>
+  {/if}
 
-      <div class="chat-area">
-        <div class="room-tools" data-testid="room-tools">
-          <ValidationConsole currentRoomId={$joinedRoomId} />
+  {#if showDissolveConfirm}
+    <div class="modal-overlay" role="presentation">
+      <div
+        class="modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="leave-modal-title"
+      >
+        <h2 id="leave-modal-title">离开协作室</h2>
+        <p class="modal-subtitle">
+          当前还有 {$participants.length} 位成员在线，您可以选择仅自己离开，或结束全员会议。
+        </p>
+        <div class="modal-actions">
+          <button type="button" class="btn-secondary" on:click={() => (showDissolveConfirm = false)}>
+            取消
+          </button>
+          <button type="button" class="btn-secondary" on:click={() => void leaveRoomAndNavigateHome()}>
+            仅自己离开
+          </button>
+          <button type="button" class="btn-danger" on:click={() => void confirmDissolveRoom()}>
+            结束并解散
+          </button>
+        </div>
+      </div>
+    </div>
+  {/if}
 
-          <div class="toolbelt" data-testid="toolbelt">
-          <section class="tool-card" data-testid="voice-panel">
-            <div class="tool-card-header">
-              <h3>实时语音</h3>
-              <span class:status-live={roomVoiceEnabled}>
-                {roomVoiceEnabled ? "房间语音已开放" : "房间语音未开放"}
+  {#if dissolvedNotice}
+    <div class="modal-overlay" role="presentation">
+      <div
+        class="modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="dissolved-modal-title"
+      >
+        <h2 id="dissolved-modal-title">协作会话已结束</h2>
+        <p class="modal-subtitle">{dissolvedNotice}</p>
+        <div class="modal-actions">
+          <button type="button" class="btn-primary" on:click={() => void leaveRoomAndNavigateHome()}>
+            返回首页
+          </button>
+        </div>
+      </div>
+    </div>
+  {/if}
+
+  <!-- Top Header Bar -->
+  <header class="room-header">
+    <div class="header-left">
+      <div class="brand-dot" aria-hidden="true">A</div>
+      <div class="room-meta">
+        <span class="room-title" title={roomId}>{roomId}</span>
+        <span class="room-count-pill">{totalTiles} 人在线</span>
+      </div>
+      <button
+        type="button"
+        class="header-btn"
+        on:click={() => void copyInviteLink()}
+        aria-label="复制邀请链接"
+      >
+        {copySuccess ? '✓ 已复制链接' : '复制邀请链接'}
+      </button>
+    </div>
+
+    <div class="header-actions">
+      <ConnectionStatus />
+      <button
+        type="button"
+        class="header-btn"
+        class:active-toggle={showDiagnostics}
+        data-testid="diagnostics-toggle"
+        aria-expanded={showDiagnostics}
+        on:click={() => void toggleDiagnosticsPanel()}
+      >
+        {showDiagnostics ? '收起诊断台' : '诊断台'}
+      </button>
+      <button type="button" class="leave-btn" on:click={handleLeaveClick}>
+        离开房间
+      </button>
+    </div>
+  </header>
+
+  <!-- Non-blocking reconnect or error banners -->
+  {#if $connectionState === 'reconnecting'}
+    <div class="status-strip strip-warn" role="status">
+      <span>信令连接暂时中断，正在自动重连并恢复会话…</span>
+    </div>
+  {:else if $error && !showNameModal}
+    <div class="status-strip strip-error" role="alert">
+      <span>{$error}</span>
+      <div class="strip-actions">
+        <button type="button" class="strip-btn" on:click={() => error.set(null)}>关闭</button>
+        <button type="button" class="strip-btn strip-btn-strong" on:click={() => void leaveRoomAndNavigateHome()}>
+          返回首页
+        </button>
+      </div>
+    </div>
+  {/if}
+
+  {#if autoplayBlocked}
+    <div class="status-strip strip-info" role="alert">
+      <span>浏览器限制了自动播放通话音频</span>
+      <button type="button" class="strip-btn strip-btn-strong" on:click={() => void resumeBlockedAudio()}>
+        点击开启声音
+      </button>
+    </div>
+  {/if}
+
+  <!-- Optional developer diagnostics drawer (collapsed by default) -->
+  {#if showDiagnostics}
+    <div class="diagnostics-drawer">
+      <ValidationConsole />
+    </div>
+  {/if}
+
+  <!-- Main Collaboration Workspace -->
+  <div class="room-content">
+    <!-- Left / Main Stage: Participant Grid + Floating Media Control Dock -->
+    <section
+      class="stage-area"
+      class:mobile-hidden={mobileActiveView !== 'stage'}
+      data-testid="room-tools"
+      aria-label="音视频舞台"
+    >
+      <div class="video-stage {stageGridClass}" class:has-spotlight={Boolean(spotlightId)}>
+        <!-- Local Participant Tile -->
+        <div
+          id="tile-local"
+          class="participant-tile"
+          class:spotlight={spotlightId === 'local'}
+          data-testid="local-video-tile"
+        >
+          {#if $localPreviewStream && (!$localVideoState.muted || $screenShareState.active)}
+            <video
+              class="tile-video"
+              class:mirrored={!$screenShareState.active}
+              class:contain={$screenShareState.active}
+              autoplay
+              muted
+              playsinline
+              use:attachStream={$localPreviewStream}
+            ></video>
+          {:else}
+            <div class="avatar-placeholder">
+              <div class="avatar-circle self">{avatarInitial($currentUserName || '我')}</div>
+              <span class="avatar-hint">
+                {$localVideoState.active && $localVideoState.muted
+                  ? '已暂停画面'
+                  : '摄像头未开启'}
               </span>
             </div>
-            <div class="tool-card-actions">
-              {#if isHost}
-                <button class="secondary-btn" on:click={handleRoomVoiceToggle}>
-                  {roomVoiceEnabled ? "关闭房间语音" : "开启房间语音"}
-                </button>
-              {/if}
-              <button
-                class="secondary-btn"
-                data-testid="voice-toggle"
-                on:click={handleVoiceToggle}
-                disabled={!roomVoiceEnabled && !$localAudioState.active}
-              >
-                {$localAudioState.active ? "关闭麦克风" : "开启麦克风"}
-              </button>
-              <button
-                class="secondary-btn"
-                data-testid="mute-toggle"
-                on:click={handleMuteToggle}
-                disabled={!$localAudioState.active}
-              >
-                {$localAudioState.muted ? "取消静音" : "静音"}
-              </button>
-            </div>
-            <p class="muted-text">
-              {#if isHost}
-                你控制全房语音开关。开启后，所有成员都可以主动打开麦克风。
-              {:else if roomVoiceEnabled}
-                房主已开放语音，你现在可以打开麦克风交流。
-              {:else}
-                等待房主开放语音后再打开麦克风。
-              {/if}
-            </p>
-            <div class="remote-audio-list">
-              {#if remoteAudioEntries.length === 0}
-                <p class="muted-text">当前没有远端音频流</p>
-              {:else}
-                {#each remoteAudioEntries as [peerId, stream] (peerId)}
-                  <div class="remote-audio-item" data-testid={`remote-audio-${peerId}`}>
-                    <span>{participantLabel(peerId)}</span>
-                    <audio autoplay playsinline use:attachStream={stream}></audio>
-                  </div>
-                {/each}
-              {/if}
-            </div>
-          </section>
+          {/if}
 
-          <section class="tool-card" data-testid="video-panel">
-            <div class="tool-card-header">
-              <h3>实时视频</h3>
-              <span class:status-live={$localVideoState.active && !$localVideoState.muted}>
-                {#if $screenShareState.active}
-                  屏幕共享中
-                {:else if $localVideoState.active && !$localVideoState.muted}
-                  摄像头已开启
-                {:else if $localVideoState.active && $localVideoState.muted}
-                  摄像头已静音
-                {:else}
-                  摄像头未开启
-                {/if}
+          <div class="tile-overlay-top">
+            {#if $screenShareState.active}
+              <span class="tile-pill pill-live">正在共享屏幕</span>
+            {/if}
+            <button
+              type="button"
+              class="tile-icon-btn"
+              aria-label={spotlightId === 'local' ? '取消放大' : '放大画面'}
+              on:click={() => (spotlightId = spotlightId === 'local' ? null : 'local')}
+            >
+              {spotlightId === 'local' ? '⤢' : '⤢'}
+            </button>
+            <button
+              type="button"
+              class="tile-icon-btn"
+              aria-label="全屏查看"
+              on:click={() => toggleFullscreenTile('tile-local')}
+            >
+              ⛶
+            </button>
+          </div>
+
+          <div class="tile-overlay-bottom">
+            <span class="tile-name" title={$currentUserName || '我'}>
+              {$currentUserName || '我'} (我)
+            </span>
+            <div class="tile-badges">
+              <span class="badge-dot" class:on={$localAudioState.active && !$localAudioState.muted}>
+                {$localAudioState.active ? ($localAudioState.muted ? '已静音' : '语音中') : '麦关'}
               </span>
             </div>
-            <div class="tool-card-actions">
-              <button
-                class="secondary-btn"
-                data-testid="video-toggle"
-                on:click={() => void handleVideoToggle()}
+          </div>
+        </div>
+
+        <!-- Remote Participant Tiles -->
+        {#each $participants as participant (participant.id)}
+          {@const remoteStream = $remoteVideoStreams.get(participant.id) ?? null}
+          {@const showVideo = isRemoteVideoVisible(participant.id)}
+          {@const remoteState = remoteMediaStates.get(participant.id)}
+          {@const peerConn = $peerStates.get(participant.id)}
+          {@const peerStat = $peerStatsMap.get(participant.id)}
+          <div
+            id={`tile-${participant.id}`}
+            class="participant-tile"
+            class:spotlight={spotlightId === participant.id}
+            data-testid={`remote-video-${participant.id}`}
+          >
+            {#if showVideo && remoteStream}
+              <video
+                class="tile-video contain"
+                autoplay
+                playsinline
+                use:attachStream={remoteStream}
               >
-                {$localVideoState.active ? "关闭摄像头" : "开启摄像头"}
-              </button>
-              <button
-                class="secondary-btn"
-                data-testid="video-mute-toggle"
-                on:click={handleVideoMuteToggle}
-                disabled={!$localVideoState.active}
-              >
-                {$localVideoState.muted ? "取消静音" : "静音视频"}
-              </button>
-              <button
-                class="secondary-btn"
-                data-testid="screen-share-toggle"
-                on:click={() => void handleScreenShareToggle()}
-              >
-                {$screenShareState.active ? "停止共享" : "共享屏幕"}
-              </button>
-            </div>
-            {#if $localPreviewStream}
-              <div class="local-video-preview">
-                <video
-                  muted
-                  playsinline
-                  autoplay
-                  use:attachVideoStream={$localPreviewStream}
-                  class="local-video"
-                >
-                  <track kind="captions" />
-                </video>
-                {#if $localVideoState.muted}
-                  <span class="video-muted-overlay">摄像头已静音</span>
-                {/if}
-                {#if $screenShareState.active}
-                  <span class="screen-share-badge">正在共享屏幕</span>
-                {/if}
+                <track kind="captions" />
+              </video>
+            {:else}
+              <div class="avatar-placeholder">
+                <div class="avatar-circle">{avatarInitial(participant.name)}</div>
+                <span class="avatar-hint">
+                  {peerConn?.connectionState === 'connected'
+                    ? '未开启画面'
+                    : '正在建立 P2P 连接…'}
+                </span>
               </div>
             {/if}
-            <p class="muted-text">
-              开启摄像头后，远程成员可以看到你的画面。你可以选择静音摄像头或共享屏幕代替画面。
-            </p>
-          </section>
 
-          <section class="tool-card" data-testid="video-grid-panel">
-            <div class="tool-card-header">
-              <h3>远程视频</h3>
-              <span>{remoteVideoEntries.length} 个视频流</span>
-            </div>
-            <div class="remote-video-grid">
-              {#if remoteVideoEntries.length === 0}
-                <p class="muted-text">当前没有远端视频流</p>
-              {:else}
-                {#each remoteVideoEntries as [peerId, stream] (peerId)}
-                  <div class="remote-video-item" data-testid={`remote-video-${peerId}`}>
-                    <div class="remote-video-label">{participantLabel(peerId)}</div>
-                    <video
-                      autoplay
-                      playsinline
-                      use:attachVideoStream={stream}
-                      class="remote-video"
-                    >
-                      <track kind="captions" />
-                    </video>
-                  </div>
-                {/each}
+            <div class="tile-overlay-top">
+              {#if remoteState?.screenSharing}
+                <span class="tile-pill pill-live">屏幕共享</span>
               {/if}
-            </div>
-          </section>
-
-          <section class="tool-card" data-testid="file-panel">
-            <div class="tool-card-header">
-              <h3>文件传输</h3>
-              <span>{selectedPeerId ? "单播" : "广播"}</span>
-            </div>
-            <div class="file-form">
-              <select bind:value={selectedPeerId} class="peer-select" data-testid="file-target">
-                <option value="">发送给所有已连接节点</option>
-                {#each $participants as participant (participant.id)}
-                  <option value={participant.id}>{participant.name}</option>
-                {/each}
-              </select>
-              <input
-                bind:this={fileInputElement}
-                type="file"
-                class="file-input"
-                data-testid="file-input"
-                on:change={handleFileChange}
-              />
+              {#if peerStat?.rttMs !== null && peerStat?.rttMs !== undefined}
+                <span class="tile-pill">{Math.round(peerStat.rttMs)} ms</span>
+              {/if}
               <button
-                class="secondary-btn"
-                data-testid="send-file"
-                on:click={handleFileSend}
-                disabled={!selectedFile}
+                type="button"
+                class="tile-icon-btn"
+                aria-label="放大画面"
+                on:click={() =>
+                  (spotlightId = spotlightId === participant.id ? null : participant.id)}
               >
-                {selectedFile ? `发送 ${selectedFile.name}` : "选择文件后发送"}
+                ⤢
+              </button>
+              <button
+                type="button"
+                class="tile-icon-btn"
+                aria-label="全屏查看"
+                on:click={() => toggleFullscreenTile(`tile-${participant.id}`)}
+              >
+                ⛶
               </button>
             </div>
-            <p class="muted-text">支持从下方输入框直接粘贴文件，默认按当前目标发送。</p>
-            <div class="transfer-list" data-testid="transfer-list">
-              {#if $fileTransfers.length === 0}
-                <p class="muted-text">还没有文件传输记录</p>
-              {:else}
-                {#each $fileTransfers as transfer (transfer.transferId)}
-                  <div class="transfer-item" data-testid={`transfer-${transfer.transferId}`}>
-                    <div class="transfer-meta">
-                      <strong>{transfer.name}</strong>
-                      <span>{transfer.direction === "send" ? "发送给" : "来自"} {transfer.peerName}</span>
-                    </div>
-                    <div class="transfer-progress">
-                      <div class="progress-track">
-                        <div class="progress-fill" style={`width: ${transfer.progress}%`}></div>
-                      </div>
-                      <span>{transfer.progress.toFixed(0)}%</span>
-                    </div>
-                    <div class="transfer-footer">
-                      <span class={`transfer-status ${transfer.status}`}>{transfer.status}</span>
-                      {#if transfer.status === "completed" && transfer.direction === "receive" && transfer.blob}
-                        <button class="download-btn" on:click={() => downloadTransfer(transfer)}>
-                          下载
-                        </button>
-                      {/if}
-                      {#if transfer.error}
-                        <span class="transfer-error">{transfer.error}</span>
-                      {/if}
-                    </div>
-                  </div>
-                {/each}
-              {/if}
+
+            <div class="tile-overlay-bottom">
+              <span class="tile-name" title={participant.name}>{participant.name}</span>
+              <div class="tile-badges">
+                {#if remoteState?.audioActive}
+                  <span class="badge-dot" class:on={!remoteState.audioMuted}>
+                    {remoteState.audioMuted ? '已静音' : '语音中'}
+                  </span>
+                {:else if $remoteAudioStreams.has(participant.id)}
+                  <span class="badge-dot on">音频</span>
+                {/if}
+              </div>
             </div>
-          </section>
           </div>
-        </div>
+        {/each}
+      </div>
 
-        <div class="message-list" bind:this={messageListElement} data-testid="message-list">
-          {#each messages as message (message.id)}
-            <div
-              class="message"
-              class:own-message={message.senderId === $currentUserId && message.type !== "system"}
-              class:other-message={message.senderId !== $currentUserId && message.type !== "system"}
-              class:system-message={message.type === "system"}
+      <!-- Hidden remote audio elements for active peer audio tracks -->
+      <div class="sr-audio-sink" aria-hidden="true">
+        {#each Array.from($remoteAudioStreams.entries()) as [peerId, stream] (peerId)}
+          <audio autoplay playsinline use:attachStream={stream}></audio>
+        {/each}
+      </div>
+
+      <!-- Floating Bottom Media Control Dock -->
+      <div class="control-dock" role="toolbar" aria-label="媒体控制栏">
+        <!-- Microphone group -->
+        <div class="control-group">
+          <button
+            type="button"
+            class="dock-btn"
+            class:dock-active={$localAudioState.active && !$localAudioState.muted}
+            class:dock-muted={$localAudioState.active && $localAudioState.muted}
+            disabled={audioPending}
+            on:click={() => void handleToggleVoice()}
+          >
+            {audioPending ? '处理中…' : $localAudioState.active ? '关闭麦克风' : '开启麦克风'}
+          </button>
+          {#if $localAudioState.active}
+            <button
+              type="button"
+              class="dock-sub-btn"
+              on:click={handleToggleMute}
             >
-              {#if message.type === "system"}
-                <div class="system-message-content">{message.content}</div>
-              {:else}
-                <div class="message-header">
-                  <span class="message-sender">{message.senderName}</span>
-                  <span class="message-time">{formatTimestamp(message.timestamp)}</span>
+              {$localAudioState.muted ? '取消静音' : '静音'}
+            </button>
+          {/if}
+          {#if audioDevices.length > 0}
+            <div class="device-menu-anchor">
+              <button
+                type="button"
+                class="dock-caret-btn"
+                aria-label="选择麦克风设备"
+                aria-expanded={showAudioMenu}
+                on:click|stopPropagation={() => {
+                  showAudioMenu = !showAudioMenu;
+                  showVideoMenu = false;
+                }}
+              >
+                ▴
+              </button>
+              {#if showAudioMenu}
+                <div class="device-popover" role="menu">
+                  <div class="popover-title">选择麦克风</div>
+                  {#each audioDevices as dev (dev.deviceId)}
+                    <button
+                      type="button"
+                      class="popover-item"
+                      class:selected={selectedAudioDeviceId === dev.deviceId}
+                      on:click={() => void handleSwitchAudioDevice(dev.deviceId)}
+                    >
+                      {dev.label || `麦克风 ${dev.deviceId.slice(0, 6)}`}
+                    </button>
+                  {/each}
                 </div>
-                <div class="message-content">{message.content}</div>
               {/if}
-            </div>
-          {/each}
-
-          {#if messages.length === 0}
-            <div class="empty-messages">
-              <p>还没有消息，开始聊天吧。</p>
             </div>
           {/if}
         </div>
 
-        <div class="message-input-container">
-          <div class="message-input-wrapper">
-            <input
-              bind:value={messageInput}
-              type="text"
-              placeholder="输入消息..."
-              class="message-input"
-              data-testid="message-input"
-              on:paste={handleMessagePaste}
-              on:keyup={handleKeyUp}
-            />
+        <!-- Camera group -->
+        <div class="control-group">
+          <button
+            type="button"
+            class="dock-btn"
+            class:dock-active={$localVideoState.active && !$localVideoState.muted}
+            class:dock-muted={$localVideoState.active && $localVideoState.muted}
+            data-testid="video-toggle"
+            disabled={videoPending}
+            on:click={() => void handleToggleVideo()}
+          >
+            {videoPending ? '处理中…' : $localVideoState.active ? '关闭摄像头' : '开启摄像头'}
+          </button>
+          {#if $localVideoState.active}
             <button
+              type="button"
+              class="dock-sub-btn"
+              on:click={handleToggleVideoMute}
+            >
+              {$localVideoState.muted ? '恢复画面' : '暂停画面'}
+            </button>
+          {/if}
+          {#if videoDevices.length > 0}
+            <div class="device-menu-anchor">
+              <button
+                type="button"
+                class="dock-caret-btn"
+                aria-label="选择摄像头设备"
+                aria-expanded={showVideoMenu}
+                on:click|stopPropagation={() => {
+                  showVideoMenu = !showVideoMenu;
+                  showAudioMenu = false;
+                }}
+              >
+                ▴
+              </button>
+              {#if showVideoMenu}
+                <div class="device-popover" role="menu">
+                  <div class="popover-title">选择摄像头</div>
+                  {#each videoDevices as dev (dev.deviceId)}
+                    <button
+                      type="button"
+                      class="popover-item"
+                      class:selected={selectedVideoDeviceId === dev.deviceId}
+                      on:click={() => void handleSwitchVideoDevice(dev.deviceId)}
+                    >
+                      {dev.label || `摄像头 ${dev.deviceId.slice(0, 6)}`}
+                    </button>
+                  {/each}
+                </div>
+              {/if}
+            </div>
+          {/if}
+        </div>
+
+        <!-- Screen share -->
+        <button
+          type="button"
+          class="dock-btn"
+          class:dock-share={$screenShareState.active}
+          disabled={screenPending}
+          on:click={() => void handleToggleScreenShare()}
+        >
+          {screenPending ? '准备中…' : $screenShareState.active ? '停止共享' : '共享屏幕'}
+        </button>
+      </div>
+    </section>
+
+    <!-- Right Collaboration Sidebar: Members Strip + Files + Chat -->
+    <aside
+      class="collab-sidebar"
+      class:mobile-hidden={mobileActiveView !== 'collab'}
+      class:drag-over={isDraggingFile}
+      aria-label="协作边栏"
+      on:dragover|preventDefault={() => (isDraggingFile = true)}
+      on:dragleave={() => (isDraggingFile = false)}
+      on:drop={handleDropFile}
+    >
+      <!-- Compact Always-Visible Online Members Bar -->
+      <div class="members-bar" data-testid="participants-panel">
+        <div class="members-header">
+          <span class="members-title">在线成员 ({totalTiles})</span>
+          <button
+            type="button"
+            class="link-btn"
+            on:click={() => (showMembersExpanded = !showMembersExpanded)}
+          >
+            {showMembersExpanded ? '收起' : '详情'}
+          </button>
+        </div>
+        <div class="members-chips" class:expanded={showMembersExpanded}>
+          <span class="member-chip self" title={$currentUserName || '我'}>
+            <span class="chip-dot on"></span>
+            <span class="chip-name">{$currentUserName || '我'} (我)</span>
+            {#if isHost}<span class="host-tag">房主</span>{/if}
+          </span>
+          {#each $participants as participant (participant.id)}
+            {@const pState = $peerStates.get(participant.id)}
+            <span class="member-chip" title={participant.name}>
+              <span
+                class="chip-dot"
+                class:on={pState?.connectionState === 'connected'}
+              ></span>
+              <span class="chip-name">{participant.name}</span>
+              {#if roomHostId === participant.id}<span class="host-tag">房主</span>{/if}
+            </span>
+          {/each}
+        </div>
+      </div>
+
+      <!-- Pending Incoming File Confirmation Banner (for large or manual-confirm files) -->
+      {#if $pendingIncomingFiles.length > 0}
+        <div class="incoming-file-alerts">
+          {#each $pendingIncomingFiles as offer (offer.key)}
+            <div class="incoming-card" role="alert">
+              <div class="incoming-info">
+                <strong title={offer.info.name}>{offer.peerName} 请求发送文件</strong>
+                <span class="incoming-meta" title={offer.info.name}>
+                  {offer.info.name} ({formatBytes(offer.info.size)})
+                </span>
+              </div>
+              <div class="incoming-actions">
+                <button type="button" class="btn-xs btn-primary" on:click={offer.accept}>
+                  接收
+                </button>
+                <button type="button" class="btn-xs btn-secondary" on:click={offer.reject}>
+                  拒收
+                </button>
+              </div>
+            </div>
+          {/each}
+        </div>
+      {/if}
+
+      <!-- File Transfer Tray (shows active/recent transfers + compact picker/dropzone) -->
+      <div class="file-tray">
+        <div class="file-tray-head">
+          <span class="tray-title">文件直传（上限 100 MB）</span>
+          <div class="file-tray-controls">
+            <label class="auto-accept-toggle" title="关闭后每次接收文件均需手动确认">
+              <input type="checkbox" bind:checked={$autoAcceptSmallFiles} />
+              <span>自动收 &le;10MB</span>
+            </label>
+            {#if $fileTransfers.some((t) => t.status !== 'in-progress')}
+              <button type="button" class="link-btn" on:click={clearCompletedTransfers}>
+                清空记录
+              </button>
+            {/if}
+          </div>
+        </div>
+
+        <div class="file-picker-row">
+          <input
+            bind:this={fileInputElement}
+            type="file"
+            data-testid="file-input"
+            class="file-input-native"
+            id="room-file-input"
+            on:change={handleFileChange}
+          />
+          <label for="room-file-input" class="file-choose-btn">
+            {selectedFile ? '更换文件' : '选择 / 拖拽文件'}
+          </label>
+          {#if $participants.length > 1}
+            <select
+              bind:value={selectedPeerId}
+              class="peer-select"
+              aria-label="选择接收成员"
+            >
+              <option value="">发给全员</option>
+              {#each $participants as participant (participant.id)}
+                <option value={participant.id}>{participant.name}</option>
+              {/each}
+            </select>
+          {/if}
+          <button
+            type="button"
+            class="send-file-btn"
+            data-testid="send-file"
+            disabled={!selectedFile || isSendingFile}
+            on:click={() => void handleSendFile()}
+          >
+            {isSendingFile ? '传输中…' : '发送文件'}
+          </button>
+        </div>
+
+        {#if selectedFile}
+          <div class="selected-file-pill">
+            <span class="selected-file-name" title={selectedFile.name}>{selectedFile.name}</span>
+            <span class="selected-file-size">{formatBytes(selectedFile.size)}</span>
+          </div>
+        {/if}
+
+        <div class="transfer-list" data-testid="transfer-list">
+          {#each $fileTransfers as transfer (transfer.key)}
+            <div class="transfer-item">
+              <div class="transfer-top">
+                <span class="transfer-name" title={transfer.name}>
+                  {transfer.direction === 'send' ? '↑' : '↓'} {transfer.name}
+                </span>
+                <span class="transfer-status status-{transfer.status}">
+                  {transferStatusLabel(transfer.status)}
+                </span>
+              </div>
+              <div class="transfer-bar-track">
+                <div
+                  class="transfer-bar-fill status-{transfer.status}"
+                  style="width: {Math.min(100, Math.round(transfer.progress))}%"
+                ></div>
+              </div>
+              <div class="transfer-bottom">
+                <span class="transfer-meta">
+                  {transfer.peerName} · {formatBytes(transfer.bytesTransferred)} / {formatBytes(transfer.size)} · {Math.round(transfer.progress)}%
+                  {#if transfer.status === 'in-progress' && transfer.speedBps}
+                    · {formatSpeed(transfer.speedBps)}
+                  {/if}
+                </span>
+                <div class="transfer-actions">
+                  {#if transfer.status === 'in-progress'}
+                    <button
+                      type="button"
+                      class="btn-xs btn-danger-outline"
+                      on:click={() => handleCancelTransfer(transfer)}
+                    >
+                      取消
+                    </button>
+                  {:else if transfer.direction === 'receive' && transfer.status === 'completed' && transfer.blob}
+                    <button
+                      type="button"
+                      class="btn-xs btn-primary"
+                      on:click={() => downloadFile(transfer)}
+                    >
+                      下载
+                    </button>
+                  {/if}
+                </div>
+              </div>
+              {#if transfer.error}
+                <div class="transfer-error">{transfer.error}</div>
+              {/if}
+            </div>
+          {/each}
+        </div>
+      </div>
+
+      <!-- Chat Messages Stream -->
+      <div class="chat-panel">
+        <div
+          class="message-list"
+          data-testid="message-list"
+          bind:this={messageListElement}
+          on:scroll={handleMessageScroll}
+        >
+          {#if messages.length === 0}
+            <div class="empty-chat">
+              <p>开始 P2P 端到端加密聊天，或直接将文件拖入此区域发送</p>
+            </div>
+          {/if}
+
+          {#each messages as msg (msg.id)}
+            {#if msg.type === 'system'}
+              <div class="msg-system">
+                <span>{msg.content}</span>
+              </div>
+            {:else}
+              <div class="msg-row" class:own={msg.senderId === $currentUserId}>
+                <div class="msg-header">
+                  <span class="msg-sender" title={msg.senderName}>{msg.senderName}</span>
+                  <span class="msg-time">{formatTimestamp(msg.timestamp)}</span>
+                </div>
+                <div class="msg-bubble">
+                  {#each splitMessageLinks(msg.content) as seg}
+                    {#if seg.type === 'link'}
+                      <a href={seg.value} target="_blank" rel="noopener noreferrer">{seg.value}</a>
+                    {:else}
+                      {seg.value}
+                    {/if}
+                  {/each}
+                </div>
+              </div>
+            {/if}
+          {/each}
+        </div>
+
+        {#if unreadCount > 0}
+          <button
+            type="button"
+            class="new-msg-pill"
+            on:click={() => void scrollToBottom(true)}
+          >
+            ↓ {unreadCount} 条新消息
+          </button>
+        {/if}
+
+        <!-- Composer -->
+        <div class="message-input-container">
+          {#if openDataChannelPeers.length === 0}
+            <div class="composer-hint">
+              当前暂无已连通的远端成员，消息会暂存并在新成员加入后自动同步
+            </div>
+          {/if}
+          <div class="composer-row">
+            <textarea
+              bind:this={textareaElement}
+              bind:value={messageInput}
+              rows="1"
+              placeholder="输入消息（Enter 发送，Shift+Enter 换行）"
+              data-testid="message-input"
+              aria-label="聊天消息输入框"
+              class="message-textarea"
+              on:input={autoResizeTextarea}
+              on:keydown={handleComposerKeydown}
+            ></textarea>
+            <button
+              type="button"
               class="send-btn"
               data-testid="send-message"
-              on:click={() => void sendMessage()}
-              disabled={!messageInput.trim()}
+              disabled={!isValidMessage(messageInput)}
+              on:click={handleSendMessage}
             >
               发送
             </button>
           </div>
         </div>
       </div>
-    </div>
-  {/if}
+    </aside>
+  </div>
+
+  <!-- Mobile Bottom Navigation Switcher (< 960px) -->
+  <nav class="mobile-nav" aria-label="视图切换">
+    <button
+      type="button"
+      class:active={mobileActiveView === 'stage'}
+      on:click={() => (mobileActiveView = 'stage')}
+    >
+      音视频舞台 ({totalTiles})
+    </button>
+    <button
+      type="button"
+      class:active={mobileActiveView === 'collab'}
+      on:click={() => {
+        mobileActiveView = 'collab';
+        unreadCount = 0;
+      }}
+    >
+      聊天与文件{#if unreadCount > 0} ({unreadCount}){/if}
+    </button>
+  </nav>
 </div>
 
 <style>
-  :global(body) {
-    margin: 0;
-    font-family: "Helvetica Neue", "PingFang SC", sans-serif;
-    color: #1f2937;
-  }
-
   .room {
     display: flex;
     flex-direction: column;
     height: 100vh;
-    min-height: 100vh;
+    height: 100dvh;
+    width: 100%;
     overflow: hidden;
-    background: linear-gradient(180deg, #f7f7fb 0%, #eef2f7 100%);
+    background: var(--bg-stage);
+    color: var(--text-on-dark);
   }
 
+  /* Header */
   .room-header {
+    flex: 0 0 auto;
+    min-height: 56px;
+    padding: 8px 16px;
+    background: rgba(15, 23, 42, 0.96);
+    border-bottom: 1px solid var(--border-dark);
     display: flex;
-    justify-content: space-between;
     align-items: center;
-    padding: 16px 24px;
-    background: rgba(255, 255, 255, 0.92);
-    border-bottom: 1px solid #dde4ee;
-    backdrop-filter: blur(12px);
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    z-index: 30;
   }
 
   .header-left {
     display: flex;
     align-items: center;
-    gap: 16px;
+    gap: 10px;
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+
+  .brand-dot {
+    width: 30px;
+    height: 30px;
+    border-radius: 9px;
+    background: linear-gradient(135deg, #2563eb 0%, #0ea5e9 100%);
+    color: #fff;
+    font-weight: 800;
+    font-size: 0.9rem;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .room-meta {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .room-title {
+    font-size: 0.92rem;
+    font-weight: 600;
+    color: var(--text-on-dark);
+    max-width: 220px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .room-count-pill {
+    padding: 2px 8px;
+    border-radius: var(--radius-pill);
+    background: rgba(51, 65, 85, 0.8);
+    color: #cbd5e1;
+    font-size: 0.74rem;
+    font-weight: 600;
+    white-space: nowrap;
   }
 
   .header-actions {
     display: flex;
     align-items: center;
-    justify-content: flex-end;
-    gap: 12px;
-    min-width: 0;
+    gap: 8px;
+    flex-shrink: 0;
   }
 
-  .header-left h1 {
-    margin: 0;
-    font-size: 1.5rem;
-  }
-
-  .room-id {
+  .header-btn {
     padding: 6px 12px;
-    border-radius: 999px;
-    background: #eef3ff;
-    color: #3554c7;
-    font-size: 0.9rem;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-dark);
+    background: rgba(30, 41, 59, 0.9);
+    color: var(--text-on-dark);
+    font-size: 0.82rem;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background 0.16s ease, border-color 0.16s ease;
   }
 
-  .leave-btn,
-  .copy-btn,
-  .confirm-btn,
-  .secondary-btn,
-  .send-btn,
-  .download-btn {
-    border: none;
-    border-radius: 10px;
-    cursor: pointer;
-    font-weight: 600;
-    transition: transform 0.18s ease, box-shadow 0.18s ease, opacity 0.18s ease;
+  .header-btn:hover {
+    background: rgba(51, 65, 85, 0.95);
+    border-color: rgba(148, 163, 184, 0.45);
+  }
+
+  .header-btn.active-toggle {
+    background: var(--brand-primary);
+    border-color: var(--brand-primary);
+    color: #fff;
   }
 
   .leave-btn {
-    padding: 10px 18px;
-    background: #e5484d;
-    color: white;
-  }
-
-  .copy-btn,
-  .confirm-btn,
-  .send-btn {
-    background: linear-gradient(135deg, #3151d3 0%, #4d7cff 100%);
-    color: white;
-  }
-
-  .secondary-btn,
-  .download-btn {
-    padding: 10px 14px;
-    background: #edf2ff;
-    color: #3151d3;
-  }
-
-  button:hover:not(:disabled) {
-    transform: translateY(-1px);
-    box-shadow: 0 8px 18px rgba(49, 81, 211, 0.12);
-  }
-
-  button:disabled {
-    cursor: not-allowed;
-    opacity: 0.55;
-  }
-
-  .connecting-status,
-  .empty-messages {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    flex-direction: column;
-    color: #64748b;
-  }
-
-  .connecting-status {
-    padding: 56px 24px;
-  }
-
-  .spinner {
-    width: 40px;
-    height: 40px;
-    border: 4px solid #e5e7eb;
-    border-top-color: #3151d3;
-    border-radius: 50%;
-    animation: spin 1s linear infinite;
-    margin-bottom: 12px;
-  }
-
-  @keyframes spin {
-    from {
-      transform: rotate(0deg);
-    }
-
-    to {
-      transform: rotate(360deg);
-    }
-  }
-
-  .error-banner {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 12px;
-    padding: 16px 24px;
-    background: #fff0f1;
-    color: #b42318;
-  }
-
-  .error-banner button {
-    padding: 8px 14px;
-    background: #b42318;
-    color: white;
-  }
-
-  .room-content {
-    display: flex;
-    flex: 1;
-    min-height: 0;
-    overflow: hidden;
-  }
-
-  .sidebar {
-    width: 300px;
-    flex: 0 0 300px;
-    min-height: 0;
-    background: rgba(255, 255, 255, 0.9);
-    border-right: 1px solid #dde4ee;
-    position: relative;
-    transition: width 0.24s ease;
-  }
-
-  .sidebar.collapsed {
-    width: 40px;
-    flex-basis: 40px;
-  }
-
-  .toggle-sidebar-btn {
-    position: absolute;
-    top: 10px;
-    right: 8px;
-    width: 24px;
-    height: 24px;
+    padding: 6px 14px;
+    border-radius: var(--radius-sm);
     border: none;
+    background: var(--danger);
+    color: #fff;
+    font-size: 0.82rem;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .leave-btn:hover {
+    background: var(--danger-hover);
+  }
+
+  /* Status strips */
+  .status-strip {
+    flex: 0 0 auto;
+    padding: 8px 16px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    font-size: 0.84rem;
+    font-weight: 500;
+  }
+
+  .strip-warn {
+    background: rgba(217, 119, 6, 0.22);
+    color: #fde68a;
+    border-bottom: 1px solid rgba(245, 158, 11, 0.35);
+  }
+
+  .strip-error {
+    background: rgba(220, 38, 38, 0.24);
+    color: #fecaca;
+    border-bottom: 1px solid rgba(239, 68, 68, 0.4);
+  }
+
+  .strip-info {
+    background: rgba(37, 99, 235, 0.24);
+    color: #bfdbfe;
+    border-bottom: 1px solid rgba(59, 130, 246, 0.4);
+  }
+
+  .strip-actions {
+    display: flex;
+    gap: 8px;
+  }
+
+  .strip-btn {
+    padding: 4px 10px;
     border-radius: 6px;
-    background: #edf2ff;
-    color: #3151d3;
+    border: 1px solid rgba(255, 255, 255, 0.3);
+    background: transparent;
+    color: #fff;
+    font-size: 0.78rem;
     cursor: pointer;
   }
 
-  .sidebar-content {
-    height: 100%;
-    box-sizing: border-box;
-    padding: 16px;
-    overflow-y: auto;
-  }
-
-  .invite-section,
-  .participants-section {
-    margin-bottom: 24px;
-  }
-
-  .invite-link-container {
-    display: flex;
-    gap: 8px;
-  }
-
-  .invite-link-input,
-  .peer-select,
-  .file-input,
-  .message-input,
-  .name-input {
-    width: 100%;
-    border: 1px solid #d8dee9;
-    border-radius: 10px;
-    padding: 12px 14px;
-    box-sizing: border-box;
-    background: white;
-  }
-
-  .participants-list {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-
-  .participant {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 10px 12px;
-    border-radius: 10px;
-    background: #f8fafc;
-  }
-
-  .current-user {
-    background: #eef3ff;
-  }
-
-  .participant-name {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-
-  .host-badge {
-    display: inline-flex;
-    align-items: center;
-    padding: 2px 8px;
-    border-radius: 999px;
-    background: #e7f8ee;
-    color: #0f7b6c;
-    font-size: 0.76rem;
-    font-weight: 700;
-  }
-
-  .chat-area {
-    display: flex;
-    flex: 1;
-    flex-direction: column;
-    min-width: 0;
-    min-height: 0;
-    overflow: hidden;
-  }
-
-  .room-tools {
-    display: flex;
-    flex: 0 0 auto;
-    flex-direction: column;
-    gap: 16px;
-    min-height: 0;
-    max-height: clamp(300px, 44vh, 520px);
-    overflow-y: auto;
-    overscroll-behavior: contain;
-    box-sizing: border-box;
-    padding: 18px 20px;
-    border-bottom: 1px solid #dde4ee;
-  }
-
-  .toolbelt {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    align-items: start;
-    gap: 16px;
-  }
-
-  .tool-card {
-    display: flex;
-    flex-direction: column;
-    gap: 14px;
-    padding: 16px;
-    border-radius: 16px;
-    background: rgba(255, 255, 255, 0.92);
-    border: 1px solid #dde4ee;
-    min-height: 0;
-  }
-
-  .tool-card-header {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 12px;
-  }
-
-  .tool-card-header h3 {
-    margin: 0;
-    font-size: 1rem;
-  }
-
-  .status-live {
-    color: #0f7b6c;
+  .strip-btn-strong {
+    background: rgba(255, 255, 255, 0.18);
     font-weight: 600;
   }
 
-  .tool-card-actions,
-  .file-form {
+  /* Collapsible Diagnostics Drawer */
+  .diagnostics-drawer {
+    flex: 0 0 auto;
+    max-height: 40vh;
+    overflow-y: auto;
+    padding: 12px 16px;
+    background: #f1f5f9;
+    color: var(--text-primary);
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  /* Main Split Workspace */
+  .room-content {
+    flex: 1 1 0;
+    min-height: 0;
     display: flex;
-    gap: 10px;
-    flex-wrap: wrap;
+    overflow: hidden;
   }
 
-  .peer-select {
-    min-width: 220px;
-  }
-
-  .remote-audio-list,
-  .transfer-list {
+  /* Stage Area (Left) */
+  .stage-area {
+    flex: 1 1 0;
+    min-width: 0;
+    min-height: 0;
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    padding: 14px 16px;
+    gap: 12px;
+    overflow: hidden;
+  }
+
+  .video-stage {
+    flex: 1 1 0;
     min-height: 0;
+    display: grid;
+    gap: 12px;
+    align-content: stretch;
+  }
+
+  .video-stage.grid-1 {
+    grid-template-columns: minmax(0, 1fr);
+    max-width: 920px;
+    width: 100%;
+    margin: 0 auto;
+  }
+
+  .video-stage.grid-2 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .video-stage.grid-4 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-auto-rows: minmax(0, 1fr);
+  }
+
+  .video-stage.grid-many {
+    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+    grid-auto-rows: minmax(180px, 1fr);
     overflow-y: auto;
   }
 
-  .remote-audio-list {
-    max-height: 180px;
+  .video-stage.has-spotlight {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 
-  .transfer-list {
-    max-height: 240px;
-  }
-
-  .remote-audio-item,
-  .transfer-item {
-    padding: 12px;
-    border-radius: 12px;
-    background: #f8fafc;
-    border: 1px solid #e7edf5;
-  }
-
-  .remote-audio-item audio {
-    width: 100%;
-    margin-top: 8px;
-  }
-
-  .muted-text {
-    margin: 0;
-    color: #64748b;
-    font-size: 0.92rem;
-  }
-
-  [data-testid="video-grid-panel"] {
-    grid-column: span 2;
-  }
-
-  .local-video-preview {
+  .participant-tile {
     position: relative;
-    border-radius: 12px;
+    background: var(--bg-stage-card);
+    border: 1px solid var(--border-dark);
+    border-radius: var(--radius-lg);
     overflow: hidden;
-    background: #1f2937;
-    aspect-ratio: 16 / 9;
-    max-height: 200px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 0;
   }
 
-  .local-video {
+  .participant-tile.spotlight {
+    grid-column: span 2;
+    grid-row: span 2;
+    border-color: var(--brand-primary);
+  }
+
+  .tile-video {
     width: 100%;
     height: 100%;
     object-fit: cover;
-    display: block;
+    background: #020617;
   }
 
-  .video-muted-overlay,
-  .screen-share-badge {
-    position: absolute;
-    padding: 4px 10px;
-    border-radius: 6px;
-    font-size: 0.78rem;
-    font-weight: 600;
-    pointer-events: none;
+  .tile-video.mirrored {
+    transform: scaleX(-1);
   }
 
-  .video-muted-overlay {
-    top: 8px;
-    left: 8px;
-    background: rgba(0, 0, 0, 0.64);
-    color: #fca5a5;
+  .tile-video.contain {
+    object-fit: contain;
   }
 
-  .screen-share-badge {
-    top: 8px;
-    right: 8px;
-    background: rgba(49, 81, 211, 0.88);
-    color: white;
+  .avatar-placeholder {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    padding: 16px;
+    text-align: center;
   }
 
-  .remote-video-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
-    gap: 14px;
-    max-height: 360px;
-    overflow-y: auto;
+  .avatar-circle {
+    width: 68px;
+    height: 68px;
+    border-radius: 50%;
+    background: linear-gradient(135deg, #334155 0%, #475569 100%);
+    color: #fff;
+    font-size: 1.6rem;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border: 2px solid rgba(148, 163, 184, 0.35);
   }
 
-  .remote-video-item {
-    border-radius: 12px;
-    overflow: hidden;
-    background: #1f2937;
-    aspect-ratio: 16 / 9;
-    position: relative;
+  .avatar-circle.self {
+    background: linear-gradient(135deg, #2563eb 0%, #0ea5e9 100%);
   }
 
-  .remote-video-label {
-    position: absolute;
-    bottom: 8px;
-    left: 8px;
-    padding: 4px 10px;
-    border-radius: 6px;
-    background: rgba(0, 0, 0, 0.64);
-    color: white;
+  .avatar-hint {
     font-size: 0.8rem;
-    font-weight: 600;
-    pointer-events: none;
+    color: var(--text-on-dark-muted);
+  }
+
+  .tile-overlay-top {
+    position: absolute;
+    top: 10px;
+    right: 10px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
     z-index: 2;
   }
 
-  .remote-video {
-    width: 100%;
-    height: 100%;
-    object-fit: cover;
-    display: block;
+  .tile-pill {
+    padding: 3px 8px;
+    border-radius: var(--radius-pill);
+    background: rgba(15, 23, 42, 0.72);
+    color: #e2e8f0;
+    font-size: 0.72rem;
+    font-weight: 600;
+    backdrop-filter: blur(6px);
   }
 
-  .transfer-meta,
-  .transfer-footer,
-  .transfer-progress {
-    display: flex;
-    justify-content: space-between;
+  .tile-pill.pill-live {
+    background: rgba(37, 99, 235, 0.88);
+    color: #fff;
+  }
+
+  .tile-icon-btn {
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    background: rgba(15, 23, 42, 0.68);
+    color: #f8fafc;
+    cursor: pointer;
+    display: inline-flex;
     align-items: center;
-    gap: 12px;
+    justify-content: center;
+    font-size: 0.82rem;
   }
 
-  .transfer-meta {
-    flex-wrap: wrap;
-    margin-bottom: 10px;
+  .tile-icon-btn:hover {
+    background: rgba(37, 99, 235, 0.85);
   }
 
-  .progress-track {
-    flex: 1;
-    height: 8px;
-    border-radius: 999px;
-    background: #e5e7eb;
+  .tile-overlay-bottom {
+    position: absolute;
+    left: 10px;
+    right: 10px;
+    bottom: 10px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    pointer-events: none;
+  }
+
+  .tile-name {
+    padding: 4px 10px;
+    border-radius: var(--radius-sm);
+    background: rgba(15, 23, 42, 0.72);
+    color: #fff;
+    font-size: 0.82rem;
+    font-weight: 600;
+    max-width: 65%;
     overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    backdrop-filter: blur(6px);
   }
 
-  .progress-fill {
-    height: 100%;
-    border-radius: inherit;
-    background: linear-gradient(135deg, #3151d3 0%, #6aa0ff 100%);
+  .tile-badges {
+    display: flex;
+    gap: 6px;
+  }
+
+  .badge-dot {
+    padding: 3px 8px;
+    border-radius: var(--radius-pill);
+    background: rgba(15, 23, 42, 0.75);
+    color: #cbd5e1;
+    font-size: 0.72rem;
+    font-weight: 600;
+  }
+
+  .badge-dot.on {
+    background: rgba(22, 163, 74, 0.86);
+    color: #fff;
+  }
+
+  .sr-audio-sink {
+    position: absolute;
+    width: 0;
+    height: 0;
+    overflow: hidden;
+    pointer-events: none;
+  }
+
+  /* Bottom Media Control Dock */
+  .control-dock {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-wrap: wrap;
+    gap: 10px;
+    padding: 10px 14px;
+    background: rgba(15, 23, 42, 0.92);
+    border: 1px solid var(--border-dark);
+    border-radius: var(--radius-lg);
+  }
+
+  .control-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    position: relative;
+  }
+
+  .dock-btn {
+    padding: 9px 15px;
+    border-radius: var(--radius-sm);
+    border: 1px solid rgba(148, 163, 184, 0.28);
+    background: #1e293b;
+    color: #f8fafc;
+    font-size: 0.86rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.16s ease, border-color 0.16s ease;
+  }
+
+  .dock-btn:hover:not(:disabled) {
+    background: #334155;
+  }
+
+  .dock-btn:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+
+  .dock-btn.dock-active {
+    background: #16a34a;
+    border-color: #16a34a;
+    color: #fff;
+  }
+
+  .dock-btn.dock-muted {
+    background: #b45309;
+    border-color: #d97706;
+    color: #fff;
+  }
+
+  .dock-btn.dock-share {
+    background: var(--brand-primary);
+    border-color: var(--brand-primary);
+    color: #fff;
+  }
+
+  .dock-sub-btn {
+    padding: 9px 10px;
+    border-radius: var(--radius-sm);
+    border: 1px solid rgba(148, 163, 184, 0.24);
+    background: rgba(30, 41, 59, 0.8);
+    color: #e2e8f0;
+    font-size: 0.8rem;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .dock-sub-btn:hover {
+    background: #334155;
+  }
+
+  .device-menu-anchor {
+    position: relative;
+  }
+
+  .dock-caret-btn {
+    width: 30px;
+    height: 36px;
+    border-radius: var(--radius-sm);
+    border: 1px solid rgba(148, 163, 184, 0.24);
+    background: rgba(30, 41, 59, 0.8);
+    color: #cbd5e1;
+    cursor: pointer;
+    font-size: 0.78rem;
+  }
+
+  .dock-caret-btn:hover {
+    background: #334155;
+    color: #fff;
+  }
+
+  .device-popover {
+    position: absolute;
+    bottom: calc(100% + 8px);
+    left: 0;
+    min-width: 220px;
+    max-width: 280px;
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    box-shadow: var(--shadow-lg);
+    padding: 6px;
+    z-index: 40;
+  }
+
+  .popover-title {
+    font-size: 0.74rem;
+    font-weight: 700;
+    color: var(--text-muted);
+    padding: 4px 8px 6px;
+  }
+
+  .popover-item {
+    width: 100%;
+    text-align: left;
+    border: none;
+    background: transparent;
+    color: var(--text-primary);
+    padding: 7px 8px;
+    border-radius: 6px;
+    font-size: 0.82rem;
+    cursor: pointer;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .popover-item:hover {
+    background: var(--bg-surface-muted);
+  }
+
+  .popover-item.selected {
+    background: var(--brand-soft);
+    color: var(--brand-primary);
+    font-weight: 600;
+  }
+
+  /* Right Collaboration Sidebar */
+  .collab-sidebar {
+    flex: 0 0 380px;
+    width: 380px;
+    max-width: 42vw;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    border-left: 1px solid var(--border-subtle);
+    overflow: hidden;
+    position: relative;
+  }
+
+  .collab-sidebar.drag-over::after {
+    content: '松开鼠标即可发送文件';
+    position: absolute;
+    inset: 8px;
+    background: rgba(37, 99, 235, 0.9);
+    color: #fff;
+    border: 2px dashed #fff;
+    border-radius: var(--radius-md);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 1.05rem;
+    font-weight: 700;
+    z-index: 50;
+    pointer-events: none;
+  }
+
+  /* Members bar */
+  .members-bar {
+    flex: 0 0 auto;
+    padding: 10px 14px;
+    background: var(--bg-surface-muted);
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .members-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 6px;
+  }
+
+  .members-title {
+    font-size: 0.8rem;
+    font-weight: 700;
+    color: var(--text-secondary);
+  }
+
+  .link-btn {
+    background: transparent;
+    border: none;
+    color: var(--brand-primary);
+    font-size: 0.78rem;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .members-chips {
+    display: flex;
+    gap: 6px;
+    overflow-x: auto;
+    padding-bottom: 2px;
+  }
+
+  .members-chips.expanded {
+    flex-wrap: wrap;
+    max-height: 120px;
+    overflow-y: auto;
+  }
+
+  .member-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 9px;
+    border-radius: var(--radius-pill);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    font-size: 0.78rem;
+    max-width: 160px;
+    flex-shrink: 0;
+  }
+
+  .member-chip.self {
+    border-color: #bfdbfe;
+    background: var(--brand-soft);
+  }
+
+  .chip-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #94a3b8;
+    flex-shrink: 0;
+  }
+
+  .chip-dot.on {
+    background: #16a34a;
+  }
+
+  .chip-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .host-tag {
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: #dbeafe;
+    color: #1d4ed8;
+    font-size: 0.68rem;
+    font-weight: 700;
+    flex-shrink: 0;
+  }
+
+  /* Incoming File Confirmation Cards */
+  .incoming-file-alerts {
+    flex: 0 0 auto;
+    padding: 8px 12px;
+    background: #eff6ff;
+    border-bottom: 1px solid #bfdbfe;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .incoming-card {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 10px;
+    background: #fff;
+    border: 1px solid #bfdbfe;
+    border-radius: var(--radius-sm);
+  }
+
+  .incoming-info {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    font-size: 0.78rem;
+  }
+
+  .incoming-meta {
+    color: var(--text-secondary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .incoming-actions {
+    display: flex;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  /* File Transfer Tray */
+  .file-tray {
+    flex: 0 0 auto;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border-subtle);
+    background: #fff;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .file-tray-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .tray-title {
+    font-size: 0.8rem;
+    font-weight: 700;
+    color: var(--text-secondary);
+  }
+
+  .file-tray-controls {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .auto-accept-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 0.74rem;
+    color: var(--text-muted);
+    cursor: pointer;
+  }
+
+  .file-picker-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .file-input-native {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  .file-choose-btn {
+    flex: 1 1 auto;
+    min-width: 0;
+    padding: 7px 10px;
+    border-radius: var(--radius-sm);
+    border: 1px dashed #94a3b8;
+    background: var(--bg-surface-muted);
+    color: var(--text-primary);
+    font-size: 0.8rem;
+    font-weight: 600;
+    text-align: center;
+    cursor: pointer;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .file-choose-btn:hover {
+    border-color: var(--brand-primary);
+    color: var(--brand-primary);
+  }
+
+  .peer-select {
+    min-width: 0;
+    max-width: 120px;
+    padding: 7px 8px;
+    border-radius: var(--radius-sm);
+    border: 1px solid #cbd5e1;
+    background: #fff;
+    font-size: 0.78rem;
+  }
+
+  .send-file-btn {
+    padding: 7px 12px;
+    border-radius: var(--radius-sm);
+    border: none;
+    background: var(--brand-primary);
+    color: #fff;
+    font-size: 0.8rem;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .send-file-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .selected-file-pill {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 5px 9px;
+    border-radius: 6px;
+    background: var(--brand-soft);
+    font-size: 0.78rem;
+  }
+
+  .selected-file-name {
+    color: var(--brand-primary);
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .selected-file-size {
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .transfer-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    max-height: 150px;
+    overflow-y: auto;
+  }
+
+  .transfer-item {
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-surface-muted);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .transfer-top,
+  .transfer-bottom {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .transfer-name {
+    font-size: 0.8rem;
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .transfer-status {
-    text-transform: uppercase;
-    font-size: 0.75rem;
-    letter-spacing: 0.04em;
+    font-size: 0.7rem;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: var(--radius-pill);
+    flex-shrink: 0;
   }
 
-  .transfer-status.completed {
-    color: #027a48;
+  .transfer-status.status-in-progress {
+    background: #dbeafe;
+    color: #1d4ed8;
   }
 
-  .transfer-status.failed {
-    color: #b42318;
+  .transfer-status.status-completed {
+    background: #dcfce7;
+    color: #15803d;
   }
 
-  .transfer-status.in-progress {
-    color: #3151d3;
+  .transfer-status.status-cancelled {
+    background: #f1f5f9;
+    color: #475569;
+  }
+
+  .transfer-status.status-failed {
+    background: #fee2e2;
+    color: #b91c1c;
+  }
+
+  .transfer-bar-track {
+    width: 100%;
+    height: 4px;
+    border-radius: 999px;
+    background: #e2e8f0;
+    overflow: hidden;
+  }
+
+  .transfer-bar-fill {
+    height: 100%;
+    background: var(--brand-primary);
+    transition: width 0.15s ease;
+  }
+
+  .transfer-bar-fill.status-completed {
+    background: var(--success);
+  }
+
+  .transfer-bar-fill.status-failed {
+    background: var(--danger);
+  }
+
+  .transfer-meta {
+    font-size: 0.72rem;
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .transfer-error {
-    color: #b42318;
-    font-size: 0.85rem;
+    font-size: 0.72rem;
+    color: var(--danger);
+  }
+
+  /* Chat Panel */
+  .chat-panel {
+    flex: 1 1 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    position: relative;
+    overflow: hidden;
   }
 
   .message-list {
-    flex: 1;
-    min-height: 160px;
+    flex: 1 1 0;
+    min-height: 120px;
     overflow-y: auto;
+    padding: 14px;
     display: flex;
     flex-direction: column;
-    gap: 14px;
+    gap: 10px;
+    background: #f8fafc;
+  }
+
+  .empty-chat {
+    margin: auto;
+    text-align: center;
     padding: 20px;
+    color: var(--text-muted);
+    font-size: 0.84rem;
+    line-height: 1.5;
   }
 
-  .message {
+  .msg-system {
+    text-align: center;
+    margin: 2px 0;
+  }
+
+  .msg-system span {
+    display: inline-block;
+    padding: 3px 10px;
+    border-radius: var(--radius-pill);
+    background: #e2e8f0;
+    color: var(--text-secondary);
+    font-size: 0.74rem;
+  }
+
+  .msg-row {
     display: flex;
     flex-direction: column;
-    max-width: 72%;
+    align-items: flex-start;
+    max-width: 88%;
   }
 
-  .own-message {
+  .msg-row.own {
     align-self: flex-end;
+    align-items: flex-end;
   }
 
-  .other-message {
-    align-self: flex-start;
-  }
-
-  .system-message {
-    align-self: center;
-    max-width: 100%;
-  }
-
-  .system-message-content {
-    padding: 8px 14px;
-    border-radius: 999px;
-    background: #e8f5e9;
-    color: #166534;
-  }
-
-  .message-header {
+  .msg-header {
     display: flex;
-    justify-content: space-between;
-    gap: 12px;
-    margin-bottom: 4px;
-    color: #64748b;
-    font-size: 0.8rem;
+    align-items: center;
+    gap: 6px;
+    margin-bottom: 3px;
+    font-size: 0.72rem;
+    color: var(--text-muted);
   }
 
-  .message-content {
-    padding: 12px 16px;
-    border-radius: 16px;
-    line-height: 1.45;
+  .msg-sender {
+    font-weight: 600;
+    max-width: 140px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .msg-bubble {
+    padding: 8px 12px;
+    border-radius: 12px;
+    background: #fff;
+    border: 1px solid var(--border-subtle);
+    color: var(--text-primary);
+    font-size: 0.88rem;
+    line-height: 1.48;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
     word-break: break-word;
   }
 
-  .own-message .message-content {
-    background: linear-gradient(135deg, #3151d3 0%, #4d7cff 100%);
-    color: white;
-    border-bottom-right-radius: 4px;
+  .msg-row.own .msg-bubble {
+    background: var(--brand-primary);
+    border-color: var(--brand-primary);
+    color: #fff;
   }
 
-  .other-message .message-content {
-    background: white;
-    color: #1f2937;
-    border: 1px solid #e5e7eb;
-    border-bottom-left-radius: 4px;
+  .msg-bubble a {
+    color: inherit;
+    text-decoration: underline;
+  }
+
+  .new-msg-pill {
+    position: absolute;
+    bottom: 84px;
+    left: 50%;
+    transform: translateX(-50%);
+    padding: 5px 12px;
+    border-radius: var(--radius-pill);
+    border: none;
+    background: var(--brand-primary);
+    color: #fff;
+    font-size: 0.76rem;
+    font-weight: 600;
+    cursor: pointer;
+    box-shadow: var(--shadow-md);
   }
 
   .message-input-container {
     flex: 0 0 auto;
     position: sticky;
     bottom: 0;
-    z-index: 3;
-    padding: 16px 20px 20px;
-    border-top: 1px solid #dde4ee;
-    background: rgba(255, 255, 255, 0.94);
-    box-shadow: 0 -8px 20px rgba(15, 23, 42, 0.06);
-  }
-
-  .message-input-wrapper {
+    padding: 10px 12px;
+    background: #fff;
+    border-top: 1px solid var(--border-subtle);
     display: flex;
-    gap: 12px;
+    flex-direction: column;
+    gap: 6px;
   }
 
-  .message-input {
-    flex: 1;
+  .composer-hint {
+    font-size: 0.72rem;
+    color: var(--text-muted);
+  }
+
+  .composer-row {
+    display: flex;
+    align-items: flex-end;
+    gap: 8px;
+  }
+
+  .message-textarea {
+    flex: 1 1 0;
+    min-width: 0;
+    resize: none;
+    padding: 8px 11px;
+    border-radius: var(--radius-sm);
+    border: 1px solid #cbd5e1;
+    font-size: 0.88rem;
+    line-height: 1.45;
+    max-height: 120px;
+    overflow-y: auto;
+  }
+
+  .message-textarea:focus {
+    outline: none;
+    border-color: var(--brand-primary);
+    box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12);
   }
 
   .send-btn {
-    min-width: 120px;
-    padding: 12px 18px;
+    flex: 0 0 auto;
+    padding: 9px 16px;
+    border-radius: var(--radius-sm);
+    border: none;
+    background: var(--brand-primary);
+    color: #fff;
+    font-size: 0.86rem;
+    font-weight: 600;
+    cursor: pointer;
   }
 
-  .name-input-overlay {
+  .send-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  /* Buttons & Modals */
+  .btn-xs {
+    padding: 3px 9px;
+    border-radius: 6px;
+    font-size: 0.74rem;
+    font-weight: 600;
+    cursor: pointer;
+    border: 1px solid transparent;
+  }
+
+  .btn-primary {
+    padding: 9px 16px;
+    border-radius: var(--radius-sm);
+    border: none;
+    background: var(--brand-primary);
+    color: #fff;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .btn-primary:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+
+  .btn-secondary {
+    padding: 9px 16px;
+    border-radius: var(--radius-sm);
+    border: 1px solid #cbd5e1;
+    background: #fff;
+    color: var(--text-primary);
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .btn-danger {
+    padding: 9px 16px;
+    border-radius: var(--radius-sm);
+    border: none;
+    background: var(--danger);
+    color: #fff;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .btn-danger-outline {
+    background: transparent;
+    border-color: #fca5a5;
+    color: var(--danger);
+  }
+
+  .modal-overlay {
     position: fixed;
     inset: 0;
-    background: rgba(15, 23, 42, 0.48);
+    background: rgba(2, 6, 23, 0.72);
+    backdrop-filter: blur(4px);
     display: flex;
     align-items: center;
     justify-content: center;
-    z-index: 50;
-  }
-
-  .dialog-overlay {
-    position: fixed;
-    inset: 0;
-    background: rgba(15, 23, 42, 0.56);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    z-index: 60;
     padding: 16px;
+    z-index: 1000;
   }
 
-  .dialog-card {
-    width: min(460px, 92vw);
-    padding: 28px;
-    border-radius: 18px;
-    background: white;
-    box-shadow: 0 30px 70px rgba(15, 23, 42, 0.24);
+  .modal {
+    width: 100%;
+    max-width: 420px;
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    border-radius: var(--radius-lg);
+    padding: 24px;
+    box-shadow: var(--shadow-lg);
   }
 
-  .dialog-card h2,
-  .dialog-card p {
-    margin-top: 0;
+  .modal h2 {
+    font-size: 1.25rem;
+    margin-bottom: 6px;
   }
 
-  .dialog-actions {
+  .modal-subtitle {
+    color: var(--text-secondary);
+    font-size: 0.86rem;
+    margin-bottom: 16px;
+    word-break: break-all;
+  }
+
+  .modal-form {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .modal-label {
+    font-size: 0.82rem;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .modal-input {
+    width: 100%;
+    padding: 10px 12px;
+    border: 1px solid #cbd5e1;
+    border-radius: var(--radius-sm);
+    font-size: 0.92rem;
+  }
+
+  .modal-error {
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    background: #fef2f2;
+    border: 1px solid #fecaca;
+    color: #b91c1c;
+    font-size: 0.82rem;
+  }
+
+  .modal-actions {
+    margin-top: 8px;
     display: flex;
     justify-content: flex-end;
-    gap: 12px;
+    gap: 8px;
+    flex-wrap: wrap;
   }
 
-  .dialog-actions.single {
-    justify-content: stretch;
+  /* Mobile Switcher */
+  .mobile-nav {
+    display: none;
   }
 
-  .name-input-modal {
-    width: min(420px, 92vw);
-    padding: 28px;
-    border-radius: 18px;
-    background: white;
-    box-shadow: 0 30px 70px rgba(15, 23, 42, 0.24);
-  }
-
-  .name-input-modal h2,
-  .name-input-modal p {
-    margin-top: 0;
-  }
-
-  .confirm-btn {
-    width: 100%;
-    padding: 12px 16px;
-  }
-
-  @media (max-width: 980px) {
+  @media (max-width: 960px) {
     .room-content {
       flex-direction: column;
     }
 
-    .sidebar,
-    .sidebar.collapsed {
+    .stage-area.mobile-hidden,
+    .collab-sidebar.mobile-hidden {
+      display: none;
+    }
+
+    .collab-sidebar {
+      flex: 1 1 0;
       width: 100%;
+      max-width: 100%;
+      border-left: none;
+    }
+
+    .video-stage.grid-2 {
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    .mobile-nav {
       flex: 0 0 auto;
-      max-height: 220px;
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      background: #0f172a;
+      border-top: 1px solid var(--border-dark);
+      padding-bottom: env(safe-area-inset-bottom, 0);
     }
 
-    .toolbelt {
-      grid-template-columns: 1fr;
+    .mobile-nav button {
+      padding: 12px 8px;
+      border: none;
+      background: transparent;
+      color: var(--text-on-dark-muted);
+      font-size: 0.86rem;
+      font-weight: 600;
+      cursor: pointer;
     }
 
-    [data-testid="video-grid-panel"] {
-      grid-column: span 1;
-    }
-
-    .remote-video-grid {
-      grid-template-columns: 1fr;
+    .mobile-nav button.active {
+      color: #fff;
+      background: rgba(37, 99, 235, 0.22);
+      border-top: 2px solid var(--brand-primary);
     }
   }
 
-  @media (max-width: 720px) {
-    .room-header,
-    .room-tools,
-    .message-input-container,
-    .message-list {
-      padding-left: 14px;
-      padding-right: 14px;
+  @media (max-width: 640px) {
+    .room-header {
+      padding: 8px 10px;
     }
 
-    .room-tools {
-      max-height: min(300px, 34vh);
+    .room-title {
+      max-width: 120px;
     }
 
-    .header-left {
-      flex-direction: column;
-      align-items: flex-start;
-      gap: 8px;
+    .control-dock {
+      padding: 8px 10px;
+      gap: 6px;
     }
 
-    .header-actions {
-      width: 100%;
-      justify-content: space-between;
+    .dock-btn {
+      padding: 8px 10px;
+      font-size: 0.8rem;
     }
-
-    .message {
-      max-width: 100%;
-    }
-
-    .message-list {
-      min-height: 120px;
-    }
-
-    .message-input-wrapper,
-    .tool-card-actions,
-    .file-form {
-      flex-direction: column;
-    }
-
-    .send-btn,
-    .secondary-btn {
-      width: 100%;
-    }
-
   }
 </style>

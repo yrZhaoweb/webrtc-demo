@@ -1,8 +1,9 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { Router, Route } from 'svelte-routing';
-  import { slide } from 'svelte/transition';
+  import { Router, Route, navigate } from 'svelte-routing';
+  import { fly } from 'svelte/transition';
   import { errorStore, networkStore } from './lib/stores';
+  import { parseRoomIdFromUrl } from './utils';
   import Home from './routes/Home.svelte';
   import Room from './routes/Room.svelte';
 
@@ -11,52 +12,70 @@
     errorStore.showError(error.message || '发生未知错误');
   }
 
-  function closeError(): void {
-    errorStore.hideError();
-  }
-
   function handleOnline(): void {
     networkStore.setOnline();
+    errorStore.showSuccess('网络已恢复连接');
   }
 
   function handleOffline(): void {
     networkStore.setOffline();
-    errorStore.showError('网络连接已断开');
+    errorStore.showWarning('当前网络已断开，恢复后将自动重连');
+  }
+
+  function handleUnhandledRejection(event: PromiseRejectionEvent): void {
+    handleGlobalError(
+      event.reason instanceof Error ? event.reason : new Error(String(event.reason))
+    );
+    event.preventDefault();
   }
 
   onMount(() => {
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
+    window.addEventListener('unhandledrejection', handleUnhandledRejection);
 
-    window.addEventListener('unhandledrejection', (event) => {
-      handleGlobalError(
-        event.reason instanceof Error ? event.reason : new Error(String(event.reason))
-      );
-      event.preventDefault();
-    });
+    // Support direct invite query links like `/?room=room-xxx` or `/?roomId=room-xxx`.
+    if (window.location.pathname === '/' && window.location.search) {
+      const targetRoomId = parseRoomIdFromUrl(window.location.href);
+      if (targetRoomId) {
+        navigate(`/room/${encodeURIComponent(targetRoomId)}`, { replace: true });
+      }
+    }
 
     return () => {
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('unhandledrejection', handleUnhandledRejection);
     };
   });
 </script>
 
 <div class="app-container">
-  {#if $errorStore.show}
-    <div class="global-error-banner" transition:slide={{ duration: 300 }}>
-      <div class="error-content">
-        <span class="error-icon">⚠️</span>
-        <span class="error-message">{$errorStore.message}</span>
-        <button class="close-error-btn" on:click={closeError}>✕</button>
-      </div>
+  {#if !$networkStore.isOnline}
+    <div class="network-status-banner" role="alert" transition:fly={{ y: -24, duration: 220 }}>
+      <span>网络已断开，正在等待网络恢复…</span>
     </div>
   {/if}
 
-  {#if !$networkStore.isOnline}
-    <div class="network-status-banner" transition:slide={{ duration: 300 }}>
-      <span class="status-icon">📡</span>
-      <span>网络连接已断开</span>
+  {#if $errorStore.toasts.length > 0}
+    <div class="toast-stack" aria-live="polite">
+      {#each $errorStore.toasts as toast (toast.id)}
+        <div
+          class="toast-item toast-{toast.level}"
+          role={toast.level === 'error' ? 'alert' : 'status'}
+          transition:fly={{ x: 24, duration: 200 }}
+        >
+          <span class="toast-message">{toast.message}</span>
+          <button
+            type="button"
+            class="toast-close"
+            aria-label="关闭通知"
+            on:click={() => errorStore.dismiss(toast.id)}
+          >
+            ✕
+          </button>
+        </div>
+      {/each}
     </div>
   {/if}
 
@@ -64,6 +83,9 @@
     <Route path="/" component={Home} />
     <Route path="/room/:roomId" let:params>
       <Room roomId={params.roomId} />
+    </Route>
+    <Route path="*">
+      <Home />
     </Route>
   </Router>
 </div>
@@ -76,77 +98,83 @@
     overflow: hidden;
   }
 
-  .global-error-banner {
-    position: fixed;
-    top: 0;
-    left: 0;
-    right: 0;
-    background: #f44336;
-    color: white;
-    padding: 16px 24px;
-    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
-    z-index: 9999;
-  }
-
-  .error-content {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    max-width: 1200px;
-    margin: 0 auto;
-    gap: 12px;
-  }
-
-  .error-icon {
-    font-size: 1.2rem;
-    flex-shrink: 0;
-  }
-
-  .error-message {
-    flex: 1;
-    font-weight: 500;
-  }
-
-  .close-error-btn {
-    background: transparent;
-    border: none;
-    color: white;
-    font-size: 1.5rem;
-    cursor: pointer;
-    padding: 0;
-    width: 24px;
-    height: 24px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    border-radius: 4px;
-    transition: background 0.2s ease;
-    flex-shrink: 0;
-  }
-
-  .close-error-btn:hover {
-    background: rgba(255, 255, 255, 0.2);
-  }
-
   .network-status-banner {
     position: fixed;
     top: 0;
     left: 0;
     right: 0;
-    background: #ff9800;
-    color: white;
-    padding: 12px 24px;
+    background: var(--warning);
+    color: #fff;
+    padding: 8px 16px;
     text-align: center;
-    font-weight: 500;
-    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
-    z-index: 9998;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 8px;
+    font-size: 0.85rem;
+    font-weight: 600;
+    z-index: 10000;
+    box-shadow: var(--shadow-sm);
   }
 
-  .status-icon {
-    font-size: 1.2rem;
+  .toast-stack {
+    position: fixed;
+    top: 68px;
+    right: 16px;
+    z-index: 9999;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    width: min(380px, calc(100vw - 32px));
+    pointer-events: none;
+  }
+
+  .toast-item {
+    pointer-events: auto;
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 12px 14px;
+    border-radius: var(--radius-md);
+    color: #fff;
+    font-size: 0.875rem;
+    line-height: 1.45;
+    box-shadow: var(--shadow-md);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+  }
+
+  .toast-error {
+    background: #dc2626;
+  }
+
+  .toast-warning {
+    background: #d97706;
+  }
+
+  .toast-success {
+    background: #15803d;
+  }
+
+  .toast-info {
+    background: #1e293b;
+  }
+
+  .toast-message {
+    flex: 1;
+    word-break: break-word;
+  }
+
+  .toast-close {
+    background: transparent;
+    border: none;
+    color: rgba(255, 255, 255, 0.85);
+    cursor: pointer;
+    font-size: 0.9rem;
+    line-height: 1;
+    padding: 2px 4px;
+    border-radius: 4px;
+    flex-shrink: 0;
+  }
+
+  .toast-close:hover {
+    background: rgba(255, 255, 255, 0.18);
+    color: #fff;
   }
 </style>

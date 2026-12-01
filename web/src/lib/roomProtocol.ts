@@ -32,6 +32,15 @@ export interface RoomDissolvedPayload extends JsonObject {
   dissolvedAt: number;
 }
 
+export interface MediaStatePayload extends JsonObject {
+  audioActive: boolean;
+  audioMuted: boolean;
+  videoActive: boolean;
+  videoMuted: boolean;
+  screenSharing: boolean;
+  updatedAt: number;
+}
+
 interface BaseRoomEnvelope<Kind extends string, Payload extends JsonObject>
   extends JsonObject {
   __demoType: typeof ROOM_ENVELOPE_TYPE;
@@ -44,7 +53,8 @@ export type RoomEnvelope =
   | BaseRoomEnvelope<"history-request", HistoryRequestPayload>
   | BaseRoomEnvelope<"history-snapshot", HistorySnapshotPayload>
   | BaseRoomEnvelope<"audio-policy", AudioPolicyPayload>
-  | BaseRoomEnvelope<"room-dissolved", RoomDissolvedPayload>;
+  | BaseRoomEnvelope<"room-dissolved", RoomDissolvedPayload>
+  | BaseRoomEnvelope<"media-state", MediaStatePayload>;
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
@@ -57,21 +67,61 @@ export function isChatMessage(value: unknown): value is ChatMessage {
 
   return (
     typeof value.id === "string" &&
+    value.id.length > 0 &&
     typeof value.senderId === "string" &&
     typeof value.senderName === "string" &&
     typeof value.content === "string" &&
     typeof value.timestamp === "number" &&
+    Number.isFinite(value.timestamp) &&
     (value.type === "user" || value.type === "system")
   );
 }
 
 export function isRoomEnvelope(value: unknown): value is RoomEnvelope {
-  return (
-    isObject(value) &&
-    value.__demoType === ROOM_ENVELOPE_TYPE &&
-    typeof value.kind === "string" &&
-    "payload" in value
-  );
+  if (
+    !isObject(value) ||
+    value.__demoType !== ROOM_ENVELOPE_TYPE ||
+    typeof value.kind !== "string" ||
+    !isObject(value.payload)
+  ) {
+    return false;
+  }
+
+  const p = value.payload;
+  switch (value.kind) {
+    case "chat-message":
+      return isChatMessage(p);
+    case "history-request":
+      return typeof p.requesterId === "string" && typeof p.requesterName === "string";
+    case "history-snapshot":
+      return (
+        typeof p.hostId === "string" &&
+        typeof p.hostName === "string" &&
+        Array.isArray(p.history)
+      );
+    case "audio-policy":
+      return (
+        typeof p.enabled === "boolean" &&
+        typeof p.hostId === "string" &&
+        typeof p.hostName === "string"
+      );
+    case "room-dissolved":
+      return (
+        typeof p.hostId === "string" &&
+        typeof p.hostName === "string" &&
+        typeof p.reason === "string"
+      );
+    case "media-state":
+      return (
+        typeof p.audioActive === "boolean" &&
+        typeof p.audioMuted === "boolean" &&
+        typeof p.videoActive === "boolean" &&
+        typeof p.videoMuted === "boolean" &&
+        typeof p.screenSharing === "boolean"
+      );
+    default:
+      return false;
+  }
 }
 
 export function createChatEnvelope(message: ChatMessage): RoomEnvelope {
@@ -150,23 +200,46 @@ export function createRoomDissolvedEnvelope(
   };
 }
 
+export function createMediaStateEnvelope(
+  state: Omit<MediaStatePayload, "updatedAt">,
+): RoomEnvelope {
+  return {
+    __demoType: ROOM_ENVELOPE_TYPE,
+    kind: "media-state",
+    payload: {
+      ...state,
+      updatedAt: Date.now(),
+    },
+  };
+}
+
 export function mergeChatMessages(
   currentMessages: ChatMessage[],
   nextMessages: ChatMessage[],
 ): ChatMessage[] {
   const merged = new Map<string, ChatMessage>();
 
-  [...currentMessages, ...nextMessages].forEach((message) => {
+  currentMessages.forEach((message) => {
+    if (isChatMessage(message)) {
+      merged.set(message.id, message);
+    }
+  });
+
+  nextMessages.forEach((message) => {
     if (!isChatMessage(message)) {
       return;
     }
-
+    const existing = merged.get(message.id);
+    // Prevent a malicious peer from overwriting someone else's historical message by reusing its ID.
+    if (existing && existing.senderId !== message.senderId) {
+      return;
+    }
     merged.set(message.id, message);
   });
 
-  return Array.from(merged.values())
-    .sort((left, right) => left.timestamp - right.timestamp)
-    .slice(-Math.max(SHARED_HISTORY_LIMIT, currentMessages.length));
+  return Array.from(merged.values()).sort(
+    (left, right) => left.timestamp - right.timestamp,
+  );
 }
 
 export function limitSharedHistory(messages: ChatMessage[]): ChatMessage[] {

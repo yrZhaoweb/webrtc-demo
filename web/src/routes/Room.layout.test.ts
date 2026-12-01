@@ -25,29 +25,25 @@ function connectionStatusCssBlock(selector: string): string {
 }
 
 describe("Room layout", () => {
-  it("keeps the message composer visible while the top tool area scrolls as one layer", () => {
+  it("uses dynamic viewport height and keeps stage and collaboration sidebar independently scrollable", () => {
     expect(roomCssBlock(".room")).toContain("height: 100vh");
+    expect(roomCssBlock(".room")).toContain("height: 100dvh");
     expect(roomCssBlock(".room")).toContain("overflow: hidden");
     expect(roomCssBlock(".room-content")).toContain("overflow: hidden");
-    expect(roomCssBlock(".room-tools")).toContain("max-height:");
-    expect(roomCssBlock(".room-tools")).toContain("overflow-y: auto");
-    expect(roomCssBlock(".room-tools")).toContain("flex: 0 0 auto");
-    expect(roomCssBlock(".toolbelt")).not.toContain("max-height:");
-    expect(roomCssBlock(".toolbelt")).not.toContain("overflow-y: auto");
     expect(roomCssBlock(".message-list")).toContain("min-height:");
     expect(roomCssBlock(".message-input-container")).toContain("flex: 0 0 auto");
     expect(roomCssBlock(".message-input-container")).toContain("position: sticky");
     expect(roomCssBlock(".message-input-container")).toContain("bottom: 0");
   });
 
-  it("keeps the validation console outside of the tool card grid", () => {
-    const roomToolsIndex = roomSource.indexOf('class="room-tools"');
+  it("keeps the developer diagnostics console inside a collapsible drawer instead of blocking the primary stage", () => {
+    const toggleIndex = roomSource.indexOf('data-testid="diagnostics-toggle"');
+    const drawerIndex = roomSource.indexOf('class="diagnostics-drawer"');
     const validationConsoleIndex = roomSource.indexOf("<ValidationConsole");
-    const toolbeltIndex = roomSource.indexOf('class="toolbelt"');
 
-    expect(roomToolsIndex).toBeGreaterThan(-1);
-    expect(validationConsoleIndex).toBeGreaterThan(roomToolsIndex);
-    expect(validationConsoleIndex).toBeLessThan(toolbeltIndex);
+    expect(toggleIndex).toBeGreaterThan(-1);
+    expect(drawerIndex).toBeGreaterThan(-1);
+    expect(validationConsoleIndex).toBeGreaterThan(drawerIndex);
   });
 
   it("keeps connection status inside the header instead of a fixed overlay", () => {

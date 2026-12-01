@@ -42,15 +42,35 @@ export function createChat(
     syncMessages(mergeChatMessages(currentMessages, nextMessages));
   }
 
-  const messageListener = (_peerId: string, message: unknown) => {
-    if (isRoomEnvelope(message) && message.kind === "chat-message") {
-      appendMessages([message.payload]);
+  const messageListener = (peerId: string, message: unknown) => {
+    const incoming =
+      isRoomEnvelope(message) && message.kind === "chat-message"
+        ? message.payload
+        : isChatMessage(message)
+          ? message
+          : null;
+
+    if (!incoming) {
       return;
     }
 
-    if (isChatMessage(message)) {
-      appendMessages([message]);
-    }
+    // Security: bind senderId to the authenticated WebRTC peerId and disallow
+    // remote peers from spoofing system notices or impersonating other users.
+    const resolvedName =
+      client
+        .getParticipants?.()
+        .find((participant) => participant.id === peerId)?.name ||
+      incoming.senderName ||
+      peerId;
+
+    appendMessages([
+      {
+        ...incoming,
+        senderId: peerId,
+        senderName: resolvedName,
+        type: "user",
+      },
+    ]);
   };
 
   client.on("message", messageListener);
